@@ -1,6 +1,42 @@
 # 期权逐笔采集：第一场怎么跑
 
-**2026-11-23（周一）。标的 SOXL。**
+**原文写于 2026-11-23（周一），标的 SOXL。**
+
+> ## 2026-11-29 更新：这份手册还能用,但有三处会骗人
+>
+> **下一个「第一场」是 2026-11-30 的 SPY。**原文里的具体数字是 SOXL 那场的,
+> 照抄会读错:
+>
+> **一、`subscribed N of 200` 现在是 `of 100`。**200 曾被当成账户给的合约上限,
+> 它不是 —— 账户额度的单位是**期权链**(同标的同到期日,全行权价+双边算一条),
+> 200 条,两个标的 ×8 个到期日只花 16 条。**合约数厂商根本不限**,现在每个标的
+> 100 个合约是我们自己定的本地上限(`option_window.quota`)。所以下面所有
+> 「of 200」请读成「of 你自己的 --quota」,「掉到 150 以下」请读成
+> 「掉到你 quota 的 75% 以下」。详见 CHANGELOG v0.107.0。
+>
+> **二、`DATA RECEIVED` 不是「推送通了」的证据。**原文说它开盘一分钟内必须出现 ——
+> 它**一定会**出现,因为**订阅后的回补走同一个 handler**。实测 2026-11-27 07:30:04,
+> 订阅后四秒,一条 **2026-11-25 16:10** 的陈年成交从这里进来。
+> 同一个回补还永久满足了 `check_not_blind` 的 `ticks > 0` 守卫,所以
+> **全日志里 `NO PRINTS` 出现过 0 次,而且不会为「整天没成交的标的」出现**。
+>
+> 要确认这一场的 tape 真的开始了,查当场自己的第一笔:
+> ```sql
+> SELECT MIN(t.ts) FROM option_ticks t JOIN option_contracts c ON c.code = t.code
+>  WHERE c.underlying = 'US.SPY' AND substr(t.ts,1,10) = '2026-11-30';
+> ```
+> 已测基准:QQQ 07:30:01–07:30:02,SOXL 恒为 09:30:00(它盘前不成交)。
+> **SPY 未测。**
+>
+> **三、那次 210 → 60 仍然没有解释,但它不是配额。**链额度两个标的只用 16/200,
+> 挤出不可能来自配额。原文把它当成「订阅被踢」的证据,现在它的状态是
+> **UNEXPLAINED** —— 真遇到短缺,查传输、查退市合约,**不要去降 `--quota`**,
+> 那只会采得更少并把问题盖住。
+>
+> **新增一行可看的遥测**:`own_option_used=N our_chains=M other_chains=K`。
+> 其中 `our_chains` 是本采集器持有的链数,正常应当等于 `own_option_used`。
+> 还有一行只打一次的 `unit guard: sharp arm live` 或 `WEAK ARM ONLY`,
+> 它告诉你单位护栏实际在用哪条判据。
 
 这一场的目的不是"开始采数据"，是**回答六个今天不存在的数**。整合进 scheduler
 的每一个参数都要用到它们，照猜的值写完明天重写，比等一天贵。
@@ -43,7 +79,7 @@ powershell -NoProfile -Command "Get-NetTCPConnection -RemotePort 11111 -State Es
 context，孤儿状态（父进程早没了），活了五十分钟。全套里的 GUI 测试会构造
 `TradeViewerQt`，那是会订阅的。
 
-**所以：09:15–16:25 之间不要跑全套。** `telemetry: subscribed N of 200` 是
+**所以：09:15–16:25 之间不要跑全套。** `telemetry: subscribed N of <quota>` 是
 今天的头号指标，多一个 quote context，那行读数就解释不了。
 
 ---
@@ -107,10 +143,15 @@ uv run analysis/option_tick_collector.py --code US.SOXL --reconcile-only
 
 ```
 DATA RECEIVED  US.SOXL261127C33000  ts=...  px=...  vol=...  BUY
-    开盘一分钟内必须出现。没出现 = 推送没通，立刻查。
+    ！不是活性信号。回补走同一个 handler，所以订阅后几秒内它一定出现，
+      哪怕那笔成交是两场之前的（实测 11-27 07:30:04 收到 11-25 16:10 的）。
+      看 ts 是不是今天；要确认 tape 真开了，用顶部那条 MIN(ts) 查询。
 
-telemetry: subscribed 200 of 200 requested  option_used=6 option_remain=194
-    ★ 最关键的一行。200 掉下去 = 订阅被踢。
+telemetry: subscribed 100 of 100 requested  option_used=16 option_remain=184
+           own_option_used=8 our_chains=8 other_chains=8
+    ★ 最关键的一行。N 掉下去 = 订阅被踢。
+      option_used 的单位是链不是合约：两个标的各 8 个到期日 = 16。
+      读到接近合约数（100）就是单位变了，护栏会自己喊。
       周日探测见过 210 → 60（加订第二个标的之后），但同一轮里
       unsubscribe_all 也没生效、数字还会自己衰减，所以分不清是真踢了
       还是收市时的脏读。这一场是唯一能分清的机会。
@@ -127,7 +168,7 @@ telemetry: greeks lag min  p50=... p90=... p99=... max=...
 | # | 数 | 从哪读 | 它决定什么 |
 |---|---|---|---|
 | 1 | 覆盖率 % | 对账输出 | 这一场的数据能不能用 |
-| 2 | `subscribed N of 200` 全天最低值 | telemetry 行 | 单标的 / 多标的；要不要做订阅自检 |
+| 2 | `subscribed N of <quota>` 全天最低值 | telemetry 行 | 单标的 / 多标的；要不要做订阅自检 |
 | 3 | greeks lag 的 p50 / p90 | **不要用 telemetry 那行**，用下面的 SQL | 采样频率、以及陈旧 delta 的修正要不要做 |
 | 4 | ticks/min，以及**最长无成交间隔** | telemetry 行 + `option_ticks` | 僵尸判定阈值 |
 | 5 | 两张表的行数、文件大小 | `option_ticks` / `option_greeks` | 保留期、eps 要不要调 |
@@ -188,8 +229,8 @@ print(f'n={len(v)}  p50={q(.5):.2f}  p90={q(.9):.2f}  p99={q(.99):.2f}  max={v[-
 | 症状 | 判断 | 动作 |
 |---|---|---|
 | 开盘一分钟没有 `DATA RECEIVED` | **先查库再下判断** | 见下面那段。**不要先重起** |
-| `subscribed N of 200` 里 N 在掉，但 N ≥ 150 | 订阅在被踢 | **记录 15 分钟**，然后重起一次看会不会再掉。衰减曲线看更久没有新信息，而「只掉过一次」和「总是会掉」是两回事 |
-| N 掉到 **150 以下** | 已经在丢数据 | **立刻重起**，别等满 15 分钟 |
+| `subscribed N of <quota>` 里 N 在掉，但 N ≥ quota 的 75% | 订阅在被踢 | **记录 15 分钟**，然后重起一次看会不会再掉。衰减曲线看更久没有新信息，而「只掉过一次」和「总是会掉」是两回事 |
+| N 掉到 **quota 的 75% 以下** | 已经在丢数据 | **立刻重起**，别等满 15 分钟 |
 | `handler_err` 在涨 | 处理器在抛异常 | 控制台里有前 5 次的 traceback，抄下来 |
 | 对账报 `NOT COMPARABLE` | 日期对不上 | `--session 2026-11-23` 显式指定 |
 | 对账报 `caught NOTHING` 的合约很多 | 订阅掉了 | 这一场的数据作废，但**这个结论本身就是收获** |

@@ -847,7 +847,11 @@ plot 数 + 真窗口,预测与实测差 ≤3%)、各尺寸真实字节数、像�
 - `default_code` 是主图的默认标的,`analysis/trade_viewer_qt.py:9873` 的
   `_default_code()` 读它;读不到才退到 `targets[0]`(现在已经是 `US.QQQ`)。
   **只影响下次启动 viewer 的默认值,不影响已经开着的窗口。**
-- `quota` 是**账户级 200 的切分**,不是每标的 200。
+- ~~`quota` 是**账户级 200 的切分**,不是每标的 200。~~ **2026-11-29 撤回,
+  说反了。**账户额度的单位是**期权链**(同标的同到期日,全行权价+双边算一条),
+  200 条,三个标的 ×8 到期日只花 24。合约数**厂商根本不限**。所以 `quota`
+  现在就是**每标的一个本地上限**,互不相干,不再按比例缩减 ——
+  旧行为下加一个标的会**悄悄砍掉**已有标的的份额。见 CHANGELOG v0.107.0。
 
 **`pct` 不动** —— SOXL 的 80% 和 QQQ 的 15% 是按各自的流量形态定的
 (SOXL 开盘能离前收 24%;QQQ 流量集中在平值),跟谁是主标的无关。
@@ -1219,3 +1223,165 @@ natural (app régime)    −0.93 ms         ~27.0%
 真值在 **0.93 ms 和 48 ms 之间**,定不了。
 
 **能确定的只有一句:87.9% 取的是这个区间的上端** —— 对缓存最有利的那一端。
+
+
+---
+
+## Convexity ladder:快照设计已定稿,等周一数据再动手 (2026-11-29)
+
+**做什么**:GEXBot 式的 convexity ladder,主图**左侧**独立竖直面板(右侧已经有
+tick profile 和 session profile 两块),纵轴价位和主图对齐。
+
+**它不是 `gex.py` 那个量。**实测自 https://docs.gexbot.com/state/convexityladder/ :
+
+| | GEXBot ladder | `gex.py` |
+|---|---|---|
+| 持仓来源 | **当日分类成交量** | 开仓量 OI |
+| 符号 | **taker(主动方)**,买方为正 | **做市商**,CALL +1 / PUT −1 |
+| 纵轴 | **行权价** | 假设 spot 网格 |
+| 重定价 | **不重定价** | BS 在网格上重算 |
+
+所以它走的是 `delta_flow.py` 那条管线(逐笔 × as-of greeks),把 delta 换成
+gamma、按行权价分组而不是按时间柱。`load_ticks` 已经选了 strike/expiry/
+opt_type/direction/volume;`load_greeks` 要多选一列 gamma。
+**`option_greeks` 已经在存 gamma**,所以不需要任何采集侧改动。
+
+### 规模与价钱(全部实测)
+
+```
+QQQ 前月完整 ladder(前 40 档 ≈ 92–97% 的成交量)
+   整日 ≈ 112 万笔     半日 ≈ 53 万笔
+现在 QQQ 全部到期日合计:20–25 万笔/场
+→ 一条完整 0DTE ladder ≈ 现有整条 QQQ tape 的 4–5 倍
+→ 两个标的 60 天保留 ≈ 36 GB
+```
+
+**合约数定 80**(40 档 × 双边)。集中度曲线:前 40 档覆盖前月 92.2% / 97.3%
+的成交量,横跨约现价 ±3.5–4%。不需要 300 份。
+
+### 快照折算:可行,但有两处会把约定焊死
+
+**行数 ≈ 40 倍、字节 ≈ 25–40 倍**(不是我一开始说的 100 倍)。实测:快照行
+含索引 **165 B**,逐笔行含索引 **269 B** —— 快照行几乎一样胖,因为六个键列里
+四个是 TEXT,UNIQUE 索引又复制一遍。而且网格不是满的,占用率 **35–60%**,
+四分之一的格子只有一笔。落点 **1.7–2.0 GB/年**(两标的 252 场)。
+
+**两处不可逆,必须在第一版就做对:**
+
+1. **NEUTRAL 没有符号。**存 `net` + `gross` 的话,`net = buy−sell`、
+   `gross = buy+sell+neutral` —— **两个方程三个未知数,永远解不回来**。
+   → 存**三个分量** `buy_gamma_vol / sell_gamma_vol / neutral_gamma_vol`,
+   net 和 gross 事后算。字节数一样,而且**列名自己把约定说清楚了**。
+2. **`nogreeks` 当 0。**feed 会零填(实测 11-27 SOXL 链 19/326 个合约
+   delta=gamma=iv=0 且 update_time 冻结,其中三个当天真的在成交)。折成 0 =
+   那些成交**无声变成「此处没有敞口」**,而 ladder 上一根零横档看起来正是
+   「这里没人」。→ `no_gamma_vol` / `n_no_gamma` 两列,NULL gamma **绝不**
+   参与求和。
+
+### 表结构(定稿)
+
+```
+ladder_flow(session, underlying, expiry, strike, opt_type, bucket_ts,
+            taker_buy_gamma_vol, taker_sell_gamma_vol, taker_neutral_gamma_vol,
+            buy_vol, sell_vol, neutral_vol,
+            no_gamma_vol, n_no_gamma,
+            gamma_vwap, greeks_lag_max_s,   -- 误差事后可刻画
+            spot_vwap,                       -- ladder 是「行权价 vs 现价」
+            max_print_vol,                   -- 次序统计量,折叠即死
+            n_prints, n_automatch,
+            rollup_version, rolled_at, src_max_ts)
+```
+
+列名带 `taker_`,因为**符号和 `gex.py` 相反**,而两块面板会同屏。
+
+**桶宽 1 分钟。**理由不是「1 分钟够」,是**代价不对称**:选细了多花约 3.2 倍
+行数(可逆,随时粗化);选粗了**不可逆**,原始笔剪掉就回不去。而且 1 分钟对齐
+仓库已有的 grain(`delta_flow.by_bar`、viewer 的 `minutes`),同一张快照能同时
+喂 opt-flow 行和 ladder。
+
+**别忘了**:新表有 `underlying` 列,**必须加进
+`scripts/archive_option_symbol.py` 的 `_BY_UNDERLYING`**,否则下次归档静默漏掉
+它 —— 和第 4 轮那个漏 60% 的洞是同一形状。
+
+### 保留分层:默认必须是「不删」
+
+`prune_before` 现在没有表名参数也没有标的过滤。改成分层时:
+
+1. 显式分类表 `_RETENTION = {"option_ticks": 14, "option_greeks": None, ...}`
+2. **默认不删。**新表忘了登记 → 只会一直长大(可见、可补救);
+   默认删 → 静默丢数据(不可见、不可补救)。**往「长大」那侧错。**
+3. **一条测试枚举 `sqlite_master` 全部表,断言每张都显式分类过。**
+4. **greeks 必须比 ticks 活得久** —— 重跑 rollup 全靠它,而且它只有 16 万行
+   对 72 万行。
+
+### 剪枝挂在「已验证」上,不是挂在年龄上
+
+> 一个没人在期间去看的窗口,不是保障,是一段延迟。
+
+每场 rollup 后写一行 `ladder_rollup_check(session, underlying, cells,
+prints_raw, prints_rolled, mismatches, checked_at, rollup_version)`
+(和 `option_subscription_check` 同形态)。**只剪有 PASS 记录的 session,
+没有记录就不剪。失败关闭。**窗口按**场**算不按天算:`10 场 ≈ 14 天`。
+每日 reconcile 输出加一行 `rollup: N cells, raw vs snapshot delta = 0` ——
+这是「有人看过」的唯一证据。
+
+### 怎么验 rollup 是对的
+
+**原理**:归档那次「全部通过」却漏 60%,是因为期望值和实现共用一个过滤器。
+→ **一个检查有没有判别力,取决于存不存在一个它能抓住、而 rollup 自己的代码
+无法同样产生的错误。**
+
+**(1) 第二个独立实现,逐格比对**,不是比总和。总和相等而桶边界错位一分钟
+是最常见的 rollup bug,总和检查对它零判别力。
+
+**(2) 在 bug 下不对称的不变量**(「和相等」在符号整体翻转下照样成立):
+- **单边格子**:`sell_vol = 0 且 neutral_vol = 0` 的格子,`net` 必须
+  **等于** `gross` 且**为正**。整体符号翻转在这里立刻死。最便宜最强的一条。
+- `|net| ≤ gross`
+- `buy+sell+neutral+no_gamma == 原始 SUM(volume)`
+- `Σ n_prints == 原始 COUNT(*)` —— 桶边界丢笔或重复算,只有这条抓得住
+- `min/max bucket_ts` 对上原始 `min/max ts`(顺带证明跑在尾单之后)
+- **唯一的外部锚**:`option_coverage.our_vol / our_ticks` 是**另一条代码路径**
+  (16:50 reconcile)写的同一场同一合约的量,`feed_vol` 更是券商侧的外部数字。
+  逐合约汇总快照必须 ≈ `our_vol` 且 ≤ `feed_vol`。
+
+**(3) 对 rollup 做变异,先验检查器** —— 这一步是归档那次缺的:
+
+| 变异 | 应当被哪条抓住 |
+|---|---|
+| 符号整体翻转 | 单边格子 |
+| NEUTRAL 并进 buy | buy_vol 对不上原始分组 |
+| 桶整体偏移一分钟 | 逐格比对 + min/max bucket_ts |
+| 用收盘 gamma 代替 as-of | gamma_vwap 与原始重算不符 |
+| NULL gamma 当 0 | no_gamma_vol 恒为 0 |
+| 丢掉最后一个桶 | Σ n_prints |
+| CALL/PUT 互换 | 逐格比对(按 opt_type) |
+| 只 rollup 被选中的合约 | 逐合约对 option_coverage |
+
+**任何一个变异活下来,就说明那条检查不存在。**
+
+**(4) gamma 本身的第二把尺子**(做一次就够):用存下的 `iv`/`spot`/`strike`/
+剩余期限自己按 BS 重算 gamma,和 feed 给的比。能抓单位错(每股 vs 每张)、
+取错列、符号约定错。
+
+### 会给出自信错答案的地方
+
+1. **在已剪枝的 session 上重跑 rollup** → 原始笔没了,得到 0 行;实现成
+   「先 DELETE 本场再插入」就会**把快照清空**。守卫:开跑前比对本场原始笔数
+   与 `option_coverage.our_ticks`,对不上就拒绝写。
+2. **rollup 对了,被 rollup 的东西不对**:方向标签解析率 86–94%、NEUTRAL 约
+   8%,净 gamma 是**系统性被削弱**的。存了三分量之后**误差上界可以从行里算
+   出来**(neutral 全算给一边)。面板上给上界,比给一个干净数字诚实。
+3. **跨天比绝对水平** —— 0DTE 每天是不同合约、不同存活时长。只有形状可比。
+4. **水平还被覆盖率缩放**(实测 87.5%–97.8%,逐场不同)。覆盖率要一起存。
+5. **`rollup_version` 必须有** —— 永久保存 + 约定变更 = 同一张表里看不见的断层。
+6. **跑早了**:尾单拖到约 16:15。挂 16:50 的 reconcile 钩子;`src_max_ts` 让
+   「跑早了」事后可见。
+
+### 周一之后要重算的
+
+- **SPY 的一切**:上面所有「每格 40 笔」「占用率 35–60%」都是 QQQ 两场、而且是
+  我们订到的最活跃合约。全量 80 份里会有更多只有 1–3 笔的格子,**实际压缩率
+  低于 40 倍**(估 25–40),行数高于 2 万–2.4 万。
+- **gamma 的 as-of 滞后在最后一小时有多糟** —— 数据现成,没跑。它决定
+  `greeks_lag_max_s` 要不要升级成分位数。
