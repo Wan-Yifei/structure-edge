@@ -57,19 +57,36 @@ def _proposals(lines):
 
 class TestTheQuotaReadIsAFactNotAnEstimate:
 
-    def test_a_short_list_proposes_lowering_this_codes_share(self, store):
+    def test_a_short_list_is_reported_as_unexplained(self, store):
+        """It used to propose "lower this code's share to 48", on the
+        reading that an account-wide 200-CONTRACT budget had been
+        over-committed. There is no such budget: the account rations
+        CHAINS and three underlyings spend 24 of 200. Lowering the share
+        would have collected less and hidden whatever actually dropped
+        them, so the shortfall is now named as unexplained."""
         _cands(store, 300, 60)
         store.record_subscription_check(SESSION, UNDER, asked=60, listed=48)
         lines = calibration_advice(store, SESSION, UNDER, _summary())
         assert "asked 60, listed 48" in _text(lines)
-        assert any("lower this code's share to 48" in p
-                   for p in _proposals(lines)), _text(lines)
+        assert any("UNEXPLAINED" in p for p in _proposals(lines)), _text(lines)
+        assert "lower this code's share" not in _text(lines), (
+            "the retracted advice came back")
+
+    def test_a_short_list_does_not_blame_the_account_quota(self, store):
+        _cands(store, 300, 60)
+        store.record_subscription_check(SESSION, UNDER, asked=60, listed=48)
+        text = _text(calibration_advice(store, SESSION, UNDER, _summary()))
+        assert "over-committed" not in text, text
+        assert "chains" in text, (
+            "the operator is told it is not the quota but not why -- the "
+            "reason is that the quota counts chains, and saying so is what "
+            "stops the next reader re-deriving the old advice")
 
     def test_a_full_list_proposes_nothing_about_the_quota(self, store):
         _cands(store, 300, 60)
         store.record_subscription_check(SESSION, UNDER, asked=60, listed=60)
         lines = calibration_advice(store, SESSION, UNDER, _summary())
-        assert "the split held" in _text(lines)
+        assert "all listed" in _text(lines)
         assert "lower this code's share" not in _text(lines)
 
     def test_a_failed_read_is_not_reported_as_zero(self, store):

@@ -30,26 +30,34 @@ _codes = SchedulerApp._option_codes
 DEFAULT = SchedulerApp._DEFAULT_OPTION["codes"]
 
 
+#: A symbol used only as an example below, chosen so that it is NOT the
+#: default. Named rather than inlined because the guard has to be able to
+#: compare against the same value the examples use -- it was written as a
+#: literal "US.SOXL" and fired, correctly, the day the default became
+#: US.QQQ and the examples silently started passing for the wrong reason.
+EXAMPLE = "US.IWM"
+
+
 class TestAnEmptyCodesListDoesNotHideACode:
 
     def test_an_empty_list_falls_through_to_the_other_spelling(self):
-        assert _codes({"codes": [], "code": "US.QQQ"}) == ["US.QQQ"]
+        assert _codes({"codes": [], "code": EXAMPLE}) == [EXAMPLE]
 
     def test_an_empty_string_falls_through_too(self):
-        assert _codes({"codes": "", "code": "US.QQQ"}) == ["US.QQQ"]
+        assert _codes({"codes": "", "code": EXAMPLE}) == [EXAMPLE]
 
-    def test_the_symbol_is_not_the_default(self):
-        """The assertions above would hold if `code` were ignored and the
-        default happened to be US.QQQ. It is not -- but a later change to
-        _DEFAULT_OPTION could make it so, and then they would pass for the
-        wrong reason. This fails the moment that happens."""
-        assert DEFAULT == ["US.SOXL"], (
-            "the examples above use US.QQQ precisely because it is NOT the "
-            "default; pick another symbol if this changes")
+    def test_the_example_symbol_is_not_the_default(self):
+        """The assertions above would hold if `code` were ignored entirely
+        and the default happened to equal EXAMPLE -- they would pass for
+        the wrong reason. This fails the moment that becomes true, whatever
+        the default is changed to."""
+        assert DEFAULT != [EXAMPLE], (
+            f"the examples above use {EXAMPLE} precisely because it is NOT "
+            "the default; pick another symbol")
 
     def test_a_populated_list_still_wins_over_code(self):
         """The precedence is unchanged: `codes` is the newer spelling."""
-        assert _codes({"codes": ["US.QQQ"], "code": "US.SOXL"}) == ["US.QQQ"]
+        assert _codes({"codes": [EXAMPLE], "code": "US.QQQ"}) == [EXAMPLE]
 
     def test_neither_spelling_still_gives_the_default(self):
         assert _codes({}) == DEFAULT

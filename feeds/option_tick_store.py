@@ -281,11 +281,16 @@ CREATE INDEX IF NOT EXISTS idx_obvol_session ON option_band_volume (session);
 -- request and measures nothing -- it is the object under test answering for
 -- itself.
 --
--- The distinction it buys: `asked 60, listed 48` is an account-wide quota
--- that was over-committed, and the fix is to lower a per-code share.
+-- The distinction it buys: `asked 60, listed 48` means contracts went
+-- missing between the request and the subscription list. This USED to be
+-- read as an over-committed account-wide quota, fixed by lowering a
+-- per-code share -- WRONG, and withdrawn 2026-11-29. The account rations
+-- CHAINS (underlying x expiry), two underlyings spend 12-16 of 200, and
+-- no contract limit is documented. A short list is unexplained and
+-- lowering a share would only collect less and hide it.
 -- `asked 60, listed 60` with contracts in caught_nothing is a dropped
--- subscription, and lowering the quota would do nothing at all. Without
--- this row the two look identical from the database.
+-- subscription instead. Without this row the two look identical from the
+-- database.
 --
 -- listed NULL means the subscription read itself failed, which is not the
 -- same as zero contracts listed.

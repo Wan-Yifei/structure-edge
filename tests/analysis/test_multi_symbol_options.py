@@ -89,10 +89,18 @@ class TestTheConfigNormaliser:
         """Silently collecting nothing is the failure mode this whole area
         keeps producing, so an empty config is not allowed to mean it."""
         for cfg in ({}, {"codes": []}, {"codes": ""}, {"code": "  "}):
-            assert self.N(cfg) == ["US.SOXL"], cfg
+            assert self.N(cfg) == ["US.QQQ"], cfg
 
-    def test_the_default_config_is_already_a_list(self):
-        assert mod.SchedulerApp._DEFAULT_OPTION["codes"] == ["US.SOXL"]
+    def test_the_default_is_a_name_that_is_actually_collected(self):
+        """A list, and the right list.
+
+        This asserted US.SOXL until 2026-11-29, when SOXL was dropped from
+        the config. option_window has gone missing from schedule.json once
+        already, for two weeks, with nobody noticing (v0.105.1); a second
+        time would have fallen back to collecting a retired name, and the
+        collector would have looked perfectly healthy doing it.
+        """
+        assert mod.SchedulerApp._DEFAULT_OPTION["codes"] == ["US.QQQ"]
 
     def test_a_round_trip_through_the_entry_box_is_stable(self):
         """What the panel shows, parsed back, must be what it showed --

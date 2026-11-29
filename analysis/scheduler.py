@@ -37,7 +37,9 @@ from core.market_calendar import (        # noqa: E402
 # moomoo import into its functions.
 from analysis.option_tick_collector import (                    # noqa: E402
     POST_CLOSE_PAD_MIN as _COLLECTOR_POST_CLOSE_PAD_MIN,
-    _QUOTA as _OPT_QUOTA_TOTAL,
+    _CONTRACTS_PER_CODE as _OPT_CONTRACTS_PER_CODE,
+    _CHAIN_QUOTA as _OPT_CHAIN_QUOTA,
+    _MAX_CHAINS as _OPT_MAX_CHAINS,
     lock_name as _opt_lock_name)
 from core.sdk_log import quiet_sdk_file_log
 from core.sdk_patches import patch_close_reason
@@ -719,16 +721,24 @@ class SchedulerApp(tk.Tk):
         "enabled":       False,   # OFF until a watched session proves it out
         # A LIST. `code` is still read (see _option_codes) so an existing
         # config keeps working, but everything written from here on is
-        # `codes`, because one process per underlying is the shape the
-        # account-wide subscription quota forces anyway.
-        "codes":         ["US.SOXL"],
+        # `codes`. One process per underlying is a choice about isolation
+        # and restarts -- it is NOT forced by the subscription quota, which
+        # is what this comment used to claim.
+        # The fallback when option_window is missing from the config -- and
+        # it HAS gone missing before, for two weeks, unnoticed (v0.105.1).
+        # It said US.SOXL until 2026-11-29, so a second disappearance would
+        # have quietly started collecting a name that was dropped, healthily
+        # and with nothing to show it was wrong.
+        "codes":         ["US.QQQ"],
         "start":         "09:15",
         "end":           "16:25",
         # Both accept a number (every code) or a {code: value} map.
-        # See _option_pct and _option_quotas. Empty quota means "divide the
-        # account-wide budget evenly", which is the only safe default: the
-        # budget is account-wide, so a per-code DEFAULT that each collector
-        # applied on its own would over-subscribe as soon as there were two.
+        # See _option_pct and _option_quotas. An empty quota means "every
+        # code gets the collector's own per-code default". It used to mean
+        # "divide the account-wide budget evenly", on the reading that the
+        # account rationed 200 CONTRACTS. It rations 200 CHAINS, nobody is
+        # over-subscribing anybody, and dividing bought nothing but fewer
+        # strikes.
         "pct":           80.0,
         "quota":         {},
         "reconcile_cron": "50 16 * * 1-5",
@@ -1060,29 +1070,36 @@ class SchedulerApp(tk.Tk):
     def _option_quotas(cfg: dict, codes: list[str]) -> dict[str, int]:
         """How many contracts each underlying may subscribe to.
 
-        The subscription quota is ACCOUNT-WIDE, so two collectors are two
-        claims on one budget and nothing at runtime divides it for them:
-        `option_used_quota` is not a contract count (measured -- see
-        log_telemetry in the collector), so it cannot be read and split.
-        A static division is therefore the only honest mechanism, and this
-        is where it happens.
+        THESE ARE NOT SHARES OF AN ACCOUNT BUDGET. They were, for a month,
+        and that was wrong about what the account actually limits. The
+        account's option quota is counted in CHAINS (underlying x expiry),
+        it is 200, and three underlyings at _MAX_CHAINS=8 spend 24 of it.
+        Contracts are not rationed by the vendor at all -- see the collector
+        module docstring for the 52 telemetry reads that settle the unit.
+
+        What a contract cap still buys is local: tape rate, the greeks
+        sweep and disk all scale with how many contracts are held, and a
+        full QQQ 0DTE chain alone is 303. So each underlying gets a cap;
+        they just do not have to add up to anything.
 
         `quota` accepts either shape:
-          * a MAP {code: n} -- explicit shares. Codes left out of the map
-            divide what is left over, evenly.
-          * a NUMBER -- the account budget to divide, replacing the
-            collector's own figure. Not "this many each": that spelling is
-            exactly the bug this function exists to prevent.
+          * a MAP {code: n} -- a cap per underlying, taken at face value.
+            Codes left out get the collector's own default each. No
+            proportional clamp: there is no shared pot to overdraw.
+          * a NUMBER -- a TOTAL the caller wants divided between the codes,
+            for someone who would rather bound the whole process group than
+            each name. Still never "this many each". Dividing it is all
+            that happens; there is no clamp, because evenly dividing a
+            total can never exceed it (see the note where the clamp was).
 
-        Over-subscription is clamped proportionally rather than refused, and
-        said out loud both times. Refusing would mean collecting nothing
-        from a typo, and silence would mean the panel shows numbers the
-        account never granted. Note that the clamp only makes the CONFIG
-        add up -- what was actually taken is read back by the collector's
-        verify_subscription right after it subscribes.
+        Whatever comes out, it only makes the CONFIG add up. What was
+        actually taken is read back by the collector's verify_subscription
+        right after it subscribes.
         """
         raw = cfg.get("quota")
-        budget = _OPT_QUOTA_TOTAL
+        per_code = _OPT_CONTRACTS_PER_CODE
+        # None means "no shared ceiling"; only the NUMBER spelling sets one.
+        budget: int | None = None
         explicit: dict[str, int] = {}
         if isinstance(raw, dict):
             for code in codes:
@@ -1103,25 +1120,67 @@ class SchedulerApp(tk.Tk):
         out = dict(explicit)
         rest = [c for c in codes if c not in out]
         if rest:
-            left = budget - sum(out.values())
-            if left < len(rest):
-                log.warning("option quota: %d left for %d underlying(s) with "
-                            "no share of their own; giving each 1",
-                            left, len(rest))
-            share = max(1, left // len(rest))
-            for code in rest:
-                out[code] = share
+            if budget is None:
+                # No shared pot. A code nobody named gets the same default
+                # one underlying on its own would get -- NOT the leftover of
+                # a budget, which is what this did while the 200 was
+                # believed to be contracts and account-wide.
+                for code in rest:
+                    out[code] = per_code
+            else:
+                left = budget - sum(out.values())
+                if left < len(rest):
+                    log.warning("option quota: %d left for %d underlying(s) "
+                                "with no share of their own; giving each 1",
+                                left, len(rest))
+                share = max(1, left // len(rest))
+                for code in rest:
+                    out[code] = share
 
-        total = sum(out.values())
-        if total > budget:
-            log.warning("option quotas add up to %d against an account "
-                        "budget of %d -- scaling them down", total, budget)
-            scaled = {c: max(1, n * budget // total) for c, n in out.items()}
-            log.warning("option quotas applied: %s",
-                        ", ".join(f"{c}={scaled[c]} (asked {out[c]})"
-                                  for c in codes))
-            out = scaled
+        # NO CLAMP, and this is not an omission. A clamp lived here for the
+        # whole life of the 200-contract misreading, and it could not fire
+        # usefully even then: with a NUMBER, `explicit` is empty, every code
+        # gets max(1, budget // n), and n * (budget // n) <= budget always
+        # holds. The only input that overran was budget < len(codes), where
+        # the rescale divided back to 1 and changed nothing. Exhausted over
+        # 1..6 codes x 59 budgets: it fired 15 times and altered 0 results.
+        # The MAP spelling is deliberately uncapped -- see the docstring.
         return out
+
+    @staticmethod
+    def _warn_chain_budget(codes: list[str]) -> int:
+        """Warn if the configured underlyings could outrun the REAL quota.
+
+        The account's option budget is counted in chains -- one underlying
+        plus one expiry, every strike and both sides, costs 1 per data type
+        subscribed -- and each collector takes at most _MAX_CHAINS of them.
+        So the worst case is len(codes) x _MAX_CHAINS, and with 8 and 200
+        the 26th underlying is the first to warn -- 25 lands exactly on the
+        quota, which is not over it.
+
+        TWO THINGS THIS ASSUMES, both thin. Billing looks like "chains
+        TOUCHED today and not yet expired" rather than chains currently
+        held (see the collector docstring), so a day of re-picks costs more
+        than one pick: 2026-11-27 held 12 at the open and touched 15 by the
+        close. And the account figure has equalled the collectors' own
+        chain counts exactly on the only two sessions with more than one
+        underlying, which is the whole basis for ignoring everything else
+        in the account. Neither moves the answer -- three underlyings land
+        around 30-50 against 200 -- but both would matter at 20.
+
+        Nothing here is expected to fire; if it ever does, the collector
+        that loses is whichever subscribes last, and silently. Returns the
+        worst case so a caller can log or test it.
+        """
+        worst = len(codes) * _OPT_MAX_CHAINS
+        if worst > _OPT_CHAIN_QUOTA:
+            log.warning(
+                "option CHAIN budget: %d underlying(s) x %d expiries = %d "
+                "against an account quota of %d. Chains are what the "
+                "account rations, not contracts -- lower the expiry count "
+                "or drop an underlying.",
+                len(codes), _OPT_MAX_CHAINS, worst, _OPT_CHAIN_QUOTA)
+        return worst
 
     @staticmethod
     def _option_pct(cfg: dict, codes: list[str]) -> dict[str, float]:
@@ -1458,8 +1517,10 @@ class SchedulerApp(tk.Tk):
                 if not self._collector_backoff_ok(key):
                     continue
                 self._launch_opt(code)
-            # A symbol dropped from the config mid-session is stopped, or it
-            # would keep its 200 subscriptions booked for the rest of the day.
+            # A symbol dropped from the config mid-session is stopped. Not
+            # to free quota -- chains are not scarce -- but because it keeps
+            # writing tape for a name nobody asked for, and its chains are
+            # only released once it goes.
             if (stale := [c for c in self._opt_procs if c not in codes]):
                 self._log(f"[opt] no longer configured: "
                           f"{', '.join(sorted(stale))} — stopping")
@@ -1789,13 +1850,15 @@ class SchedulerApp(tk.Tk):
         if not script.exists():
             return
         env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-        # Both are computed over the WHOLE code list, not for this one code:
-        # a share of an account-wide budget is only defined against the
-        # others claiming it, so launching one collector still needs to know
-        # who else is configured.
+        # Computed over the WHOLE code list, not for this one code. The
+        # contract cap no longer needs that -- caps are per underlying and
+        # independent -- but `quota` still accepts a NUMBER meaning "divide
+        # this total", and the chain check is only meaningful against every
+        # underlying configured, so both still need the full list.
         codes = self._option_codes(cfg)
         if code not in codes:
             codes = codes + [code]
+        self._warn_chain_budget(codes)
         quota = self._option_quotas(cfg, codes)[code]
         pct = self._option_pct(cfg, codes)[code]
         cmd = [sys.executable, str(script),

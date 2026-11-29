@@ -1,7 +1,7 @@
-"""Collect the option tape and the greeks needed to sign it. SOXL first.
+"""Collect the option tape and the greeks needed to sign it.
 
 Usage:
-    uv run analysis/option_tick_collector.py [--code US.SOXL] [--pct 30]
+    uv run analysis/option_tick_collector.py [--code US.QQQ] [--pct 30]
                                              [--greeks-secs 5] [--dry-run]
 
 WHY A COLLECTOR AND NOT A QUERY
@@ -33,12 +33,68 @@ customer-to-customer crosses, where no dealer inventory changes at all and
 this still counts the trade. That is a property of the measure, not a bug
 to fix later.
 
-SUBSCRIPTION QUOTA
-------------------
-200 option contracts, account-wide (`option_remain_quota`). A full QQQ 0DTE
-chain is 303, so the set has to be chosen. Chosen by MONEYNESS rather than
-by count: gamma and volume both concentrate near the money, and a fixed
-count would behave differently on a $31 underlying than on a $600 one.
+SUBSCRIPTION QUOTA -- COUNTED IN CHAINS, NOT CONTRACTS
+------------------------------------------------------
+`option_remain_quota` is 200, and its unit is the CHAIN.
+
+WHAT SETTLES THAT IS THE MEASUREMENT BELOW, not the vendor's wording. The
+order matters: two vendor pages disagree with each other, and picking the
+one that suits us would be choosing a referee. 52 telemetry reads on this
+account decided it; the vendor text then explains the mechanism, which is
+what turns a match into an account-independent rule rather than a
+coincidence:
+
+    每条期权链（同一到期日多只期权，包含组合期权）订阅一个类型即占用
+    1 个期权订阅额度，取消订阅会释放占用的额度。
+
+Three consequences, in the order they bite:
+
+  * Widening the strike band inside an expiry is FREE. Adding an expiry is
+    not. `pct` costs nothing here; _MAX_CHAINS is what spends.
+  * "订阅一个类型" is PER DATA TYPE. Only SubType.TICKER is subscribed
+    today, so a chain costs 1. Adding ORDER_BOOK for options would cost a
+    second one per chain. Documented, NOT measured here.
+  * "取消订阅会释放" -- also documented, NOT observed here, and the one
+    natural experiment points elsewhere. On 2026-11-25 the 15:41 re-pick
+    left 9 chains live, yet 16:12 read 10, which is the day's cumulative
+    11 minus the one chain that EXPIRED. Consistent with billing for
+    "touched today and not yet expired" rather than for what is currently
+    held. A crashed process never unsubscribes cleanly either, so this is
+    not evidence against the vendor -- it is an untested half of the rule,
+    and the budget should be read as chains TOUCHED in a day.
+
+This file said "200 option contracts" for its first month and divided that
+figure between underlyings as if contracts were the scarce thing. They are
+not. Measured on this account -- 52 telemetry reads over THREE sessions
+(2026-11-24 subscribed 200 contracts across 6 chains but recorded no
+telemetry at all, so it is not one of them):
+
+    2026-11-23  12 reads  200 contracts /  6 chains  ->  used=6,  remain=194
+    2026-11-25  24 reads  200 contracts / 11 chains  ->  used=11, remain=189
+    2026-11-25   2 reads  after 16:12, one chain EXPIRED -> used=10
+    2026-11-27  14 reads  200 contracts / 12 chains  ->  used=12, remain=188
+
+Contracts held constant at 200 while the reading tracked the chain count
+exactly. A contract-denominated quota would have read 200 every time.
+
+Two competing readings were pre-specified and both die on the same data: a
+bare union of expiry DATES gives 10 on 11-27 against a measured 12 (the
+unit is the (underlying, expiry) PAIR), and the number of get_option_chain
+range calls gives 5.
+
+The account figure equalled the sum of the two collectors' chains exactly
+on both two-underlying sessions (11 = 6+5, 12 = 7+5), so nothing else in
+the account was spending chains. That residual is the only evidence that
+len(codes) x _MAX_CHAINS is the whole consumption, and it is two sessions
+deep.
+
+So the ceiling that matters here is _MAX_CHAINS x underlyings against 200,
+which is nowhere near binding. _CONTRACTS_PER_CODE is ours, not the API's:
+a full QQQ 0DTE chain is 303 contracts and the tape, the greeks timer and
+the disk all scale with how many are held, so the set is still chosen --
+by MONEYNESS rather than by count, because gamma and volume concentrate
+near the money and a fixed count behaves differently on a $31 underlying
+than on a $600 one.
 """
 
 from __future__ import annotations
@@ -46,6 +102,7 @@ from __future__ import annotations
 import argparse
 import logging
 import pathlib
+import re
 import signal
 import sys
 import threading
@@ -78,7 +135,19 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 _DEFAULT_DB = pathlib.Path(__file__).parent.parent / "db" / "option_ticks.db"
-_QUOTA = 200                 # option_remain_quota, account-wide
+# TWO different ceilings, kept apart because they were one constant for a
+# month and the merged one was wrong about its own unit.
+#
+# _CHAIN_QUOTA is the account's real option budget (`option_remain_quota`),
+# counted in CHAINS. Spent by _MAX_CHAINS x underlyings, so three
+# underlyings at 8 expiries each spend 24 of 200.
+#
+# _CONTRACTS_PER_CODE is OURS. No API grants or denies it. It bounds the
+# tape rate, the greeks sweep and the disk, all of which scale with how
+# many contracts are held, and it is the number the config's
+# `option_window.quota` overrides per underlying.
+_CHAIN_QUOTA = 200
+_CONTRACTS_PER_CODE = 200
 _RETENTION_DAYS = 60
 _CHECKPOINT_EVERY = 10       # watchdog ticks between WAL checkpoints
 # Telemetry every ~30 min at the default 15 s sweep: the subscription count,
@@ -198,7 +267,8 @@ def _is_rate_limited(msg: str) -> bool:
             or "rate limit" in low)
 
 
-def pick_contracts(ctx, code: str, pct: float, quota: int = _QUOTA,
+def pick_contracts(ctx, code: str, pct: float,
+                   quota: int = _CONTRACTS_PER_CODE,
                    days: int = 45) -> tuple[list[dict], dict]:
     """Nearest expiry, strikes within +/-pct% of spot, capped at *quota*.
 
@@ -206,7 +276,14 @@ def pick_contracts(ctx, code: str, pct: float, quota: int = _QUOTA,
     opt_type/expiry so the store can record what the codes mean.
 
     Picking by moneyness, not by a fixed strike count: strike SPACING varies
-    by underlying ($1 on SOXL at $31, $5 on QQQ at $608), so a count means a
+    by underlying -- and NOT the way this line claimed for its first month.
+    It said "$1 on SOXL at $31, $5 on QQQ at $608"; measured against
+    option_candidates on 2026-11-27, QQQ is a $1 grid throughout the band
+    actually in use (180 of 186 gaps on the front expiry are $1.00, with $5
+    appearing only in the far wings), and SOXL is $1 with $0.50 on some
+    expiries. The $5 figure described an older monthly grid. It matters
+    because it was used to argue that a second ~$600 name would admit five
+    times the candidates; it admits about 1.1x. A count still means a
     different price window on each name, while a percentage does not.
     """
     import pandas as pd
@@ -672,9 +749,12 @@ def _band_coverage(ctx, store: OptionTickStore, session: str,
     fewer contracts means the survivors are the active ones, so the ratio
     walks toward 100% while real coverage falls. On 2026-11-24 the
     subscribed set reconciled at 100.0% while holding 62.4% of the
-    candidate band's volume -- and that gap is about to be the normal case,
-    because an account-wide quota divided between two underlyings is a
-    smaller selection on both.
+    candidate band's volume. That gap was expected to become the normal
+    case "because an account-wide quota divided between two underlyings is
+    a smaller selection on both" -- WITHDRAWN, there is no such division:
+    the account rations chains and every underlying keeps its own contract
+    cap. The gap itself is real and unchanged; only the reason given for
+    expecting it to widen was wrong.
 
     THREE ratios, because one number cannot separate three questions and
     the first version of this collapsed them into two sets that were not
@@ -1077,12 +1157,17 @@ def verify_subscription(ctx, codes: list[str]) -> int | None:
     _TELEMETRY_EVERY, about 30 minutes in at the default sweep, and a
     shortfall at the open is worth knowing at the open.
 
-    It matters more now than it did with one underlying: with the
-    account-wide quota divided between two collectors, a short subscription
-    is the expected shape of asking for more contracts than are left, and
-    nothing else reports it. The quota fields cannot: option_used_quota is
-    not a contract count (see log_telemetry), so the subscription LIST is
-    the only honest read of what was actually taken.
+    The quota fields cannot stand in for it. option_used_quota counts
+    CHAINS, and a chain reads 1 whether it holds 5 contracts or 300, so no
+    quota reading can ever reveal a contract that failed to subscribe. The
+    subscription LIST is the only honest read of what was taken.
+
+    A shortfall here is NOT explained by the account quota. Three
+    underlyings at _MAX_CHAINS spend 24 of 200, so a short list means
+    something else: a transport fault, a contract that stopped listing, or
+    the unexplained eviction described in log_telemetry. Do not respond by
+    lowering a collector's --quota; that was the old advice and it rested
+    on a budget that does not exist.
 
     Returns the count, or None when the read itself failed -- which is not
     the same as zero and must not be logged as one.
@@ -1104,14 +1189,62 @@ def verify_subscription(ctx, codes: list[str]) -> int | None:
     if live < len(codes):
         log.warning(
             "only %d of %d contracts are in the subscription list right "
-            "after subscribing -- %d short. With the account-wide quota "
-            "divided between underlyings, this is what asking for more "
-            "than is left looks like; lower this collector's --quota or "
-            "the other one's.", live, len(codes), len(codes) - live)
+            "after subscribing -- %d short. This is NOT the account quota: "
+            "that one counts chains and is barely touched. Something else "
+            "dropped them -- transport, a delisted contract, or the "
+            "unexplained eviction in log_telemetry. Lowering --quota would "
+            "only collect less and hide it.",
+            live, len(codes), len(codes) - live)
     else:
         log.info("subscription verified: %d of %d contracts listed",
                  live, len(codes))
     return live
+
+
+#: US.QQQ261127C605000 -> the YYMMDD in the middle. Anchored at both ends
+#: so a code shaped differently fails to match instead of yielding a
+#: plausible wrong date; the caller treats "any code unparseable" as "do
+#: not know", never as a smaller chain count.
+_CODE_EXPIRY_RE = re.compile(r"^[A-Z]{2}\.[A-Z]+(\d{6})[CP]\d+$")
+
+
+#: How many contracts per chain it takes before the chain unit and a
+#: contract unit predict visibly different numbers. The account-wide
+#: check in the quota guard needs this, because the figure it reads includes
+#: every other collector: a collector holding 10 contracts across 4 chains
+#: sits under an account reading of 12 on a perfectly normal day, and
+#: without this term it would warn every sweep. Monday's configuration is
+#: 100 contracts over 8 chains -- a ratio of 12.5 against this 4, so three
+#: times the separation the guard needs.
+_UNIT_GUARD_MIN_RATIO = 4
+
+
+def _chains_in(codes: list[str]) -> int | None:
+    """FALLBACK chain count, parsed back out of the contract codes.
+
+    Prefer `state["chains"]`, which main() records from the API's own
+    expiry field at selection time. This exists for callers that have the
+    codes and nothing else.
+
+    A chain is one underlying plus one expiry, so for a single-underlying
+    collector it is the number of distinct expiries. This is what the
+    account's option quota is denominated in -- see the module docstring.
+
+    Returns None if ANY code fails to parse, which is not hypothetical:
+    an OCC-adjusted root (SOXL1, QQQ1 after a split or a special dividend)
+    gives US.SOXL1261127C36000, where [A-Z]+ stops at SOXL and the six
+    digits then eat 126112, leaving 7 where C or P must be. A partial
+    count would be smaller than the truth, and the guard compares the
+    account figure AGAINST it -- so undercounting makes the warning harder
+    to trigger, which is the direction that hides a unit change.
+    """
+    out = set()
+    for c in codes:
+        m = _CODE_EXPIRY_RE.match(c)
+        if not m:
+            return None
+        out.add(m.group(1))
+    return len(out) or None
 
 
 def log_telemetry(ctx, codes: list[str], last_greeks: dict, state: dict) -> None:
@@ -1120,17 +1253,32 @@ def log_telemetry(ctx, codes: list[str], last_greeks: dict, state: dict) -> None
     Each of these is a number that cannot be obtained with the market shut,
     and each one is a parameter something downstream needs:
 
-      subscription count   whether subscribing one symbol's chain quietly
-                           evicts part of it. A Sunday probe saw 210 SOXL
-                           contracts fall to 60 after 30 QQQ ones were
-                           added, but unsubscribe_all did not take effect
-                           in the same run and the figure decayed on its
-                           own, so it could equally have been a stale read
-                           at the close. Only a live session separates them.
-      quota fields         option_used_quota is NOT a contract count --
-                           50 contracts read 1, 400 read 2, and adding 120
-                           already-subscribed ones took it from 4 DOWN to 3.
-                           Logged to learn the unit, never used as a gate.
+      subscription count   what was actually taken. The quota fields cannot
+                           answer this -- they count chains, and a chain
+                           reads 1 whether it holds 5 contracts or 300 --
+                           so the subscription LIST is the only honest read.
+                           UNEXPLAINED, left standing deliberately: a Sunday
+                           probe saw 210 SOXL contracts fall to 60 after 30
+                           QQQ ones were added. unsubscribe_all did not take
+                           effect in the same run and the figure decayed on
+                           its own, so it may have been a stale close-time
+                           read. It is NOT evidence of a contract ceiling --
+                           the vendor documents no such limit and 2026-11-29
+                           the decision was taken not to probe for one. If a
+                           subscription ever comes back short while the chain
+                           budget is clearly unspent, start here.
+      quota fields         SETTLED, and the answer is CHAINS. 52 reads over
+                           THREE sessions held contracts at 200 while the
+                           reading moved 6 -> 11 -> 12 with the chain count
+                           (see the module docstring). The three figures
+                           this line used to cite -- 50 contracts read 1,
+                           400 read 2, 120 already-subscribed ones took it
+                           from 4 DOWN to 3 -- have NO SURVIVING LOG and
+                           cannot be re-derived. The first two agree with
+                           the chain unit; the third is unexplained, and a
+                           later reader should treat all three as hearsay
+                           rather than evidence. Still logged, now to watch
+                           a known unit rather than to learn an unknown one.
       greeks staleness     now - update_time, which sets how much a tick's
                            delta can be wrong. The after-hours snapshot only
                            gives the ordering, not the magnitudes.
@@ -1165,14 +1313,141 @@ def log_telemetry(ctx, codes: list[str], last_greeks: dict, state: dict) -> None
             mine = sub.get("own_used")
             theirs = (total - mine) if (total is not None
                                         and mine is not None) else None
-            log.info("telemetry: subscribed %s of %d requested  "
-                     "option_used=%s option_remain=%s  "
-                     "total_used=%s remain=%s  ours=%s others=%s",
-                     live if live is not None else "?", len(codes),
-                     sub.get("option_used_quota"),
-                     sub.get("option_remain_quota"),
-                     total, sub.get("remain"), mine,
-                     theirs if theirs is not None else "?")
+            # own_option_used_quota is THIS CONNECTION's chain count, and
+            # it is the only field that attributes chains to a collector
+            # rather than to the account. Without it the claim that the
+            # account figure equals the collectors' own chains added up is
+            # an inference from two sessions; with it, each process states
+            # its own share and the residual is checkable every sweep.
+            #
+            # MIND THE ZERO. The SDK sets this to 0 and overwrites it only
+            # for the connection flagged is_own_conn
+            # (open_quote_context.py:1206,1214), so 0 means EITHER this
+            # connection holds no chains OR the field was never filled.
+            # The discriminator is not in this process: it is whether the
+            # collectors' own figures add up to the account's.
+            own_opt = sub.get("own_option_used_quota")
+            opt_used = sub.get("option_used_quota")
+            # The API's own expiry field first; the code parser only when
+            # this telemetry call has no state behind it.
+            chains = state.get("chains") or _chains_in(codes)
+            # Chains the account is spending that are not ours. Under the
+            # chain unit with two collectors at 8 expiries each this should
+            # sit at 8 every sweep -- which turns "the account figure is
+            # the collectors' own counts added up" from an inference drawn
+            # over two sessions into something checkable every 30 minutes.
+            # Logged as a number, never warned on: the equivalent figure
+            # for the equity budget (`others`) is non-zero in every normal
+            # session, and a warning that fires 28 times a day saying
+            # nothing is how the one log a first live session asks an
+            # operator to read gets ignored.
+            other_chains = (opt_used - own_opt) if (opt_used is not None
+                                                    and own_opt is not None
+                                                    ) else None
+            # THREE LINES, NOT ONE, and the option line PRINTS THE EQUATION.
+            #
+            # The single line this replaces was correct and unreadable: ten
+            # numbers, four of them named "used", two unrelated budgets
+            # interleaved (remain=992 is the stock one, option_remain=184
+            # the option one), and nothing to show which two of the ten are
+            # supposed to be EQUAL. That equality is the whole point of the
+            # line -- our_chains should equal own_option_used -- and a
+            # reader had no way to know it.
+            #
+            # Written as `ours 8 = own_option_used 8`, it says so itself:
+            # the day it reads `ours 8 != own_option_used 100`, nobody
+            # needs any background to see that something is wrong. Putting
+            # the invariant into the output format is the cheapest way to
+            # make correct text readable.
+            _q = lambda v: "?" if v is None else v       # noqa: E731
+            eq = "=" if (chains is not None and own_opt is not None
+                         and chains == own_opt) else "!="
+            log.info("telemetry: subscribed %s of %d requested",
+                     _q(live), len(codes))
+            log.info("telemetry:   option budget (CHAINS): ours %s %s "
+                     "own_option_used %s | others %s | account %s of %s",
+                     _q(chains), eq, _q(own_opt), _q(other_chains),
+                     _q(opt_used),
+                     _q((opt_used + sub.get("option_remain_quota"))
+                        if (opt_used is not None
+                            and sub.get("option_remain_quota") is not None)
+                        else None))
+            log.info("telemetry:   stock budget:            ours %s | "
+                     "others %s | account %s, %s left",
+                     _q(mine), _q(theirs), _q(total), _q(sub.get("remain")))
+
+            # WHICH GUARD IS ACTUALLY RUNNING, said once per process.
+            # own_option_used_quota is initialised to 0 by the SDK and
+            # overwritten only for the connection flagged is_own_conn, so
+            # if OpenD never fills it the per-connection check below never
+            # and the code, its comments and the CHANGELOG would all still
+            # describe a protection that is not there. Declaring it costs
+            # one line and answers "what am I actually covered by".
+            if not state.get("_unit_guard_declared"):
+                state["_unit_guard_declared"] = True
+                if own_opt:
+                    log.info("unit guard: watching own_option_used=%s, this "
+                             "connection's OWN chain count -- no other "
+                             "collector can affect it, so a change in how "
+                             "the quota is counted shows up here exactly",
+                             own_opt)
+                else:
+                    log.info("unit guard: own_option_used was not reported "
+                             "(read %r), so this can only watch the "
+                             "ACCOUNT-WIDE option_used, which includes every "
+                             "other collector's chains. That is a weaker "
+                             "check: it needs a bigger gap before it will "
+                             "say anything.", own_opt)
+
+            # THE UNIT GUARD. option_used_quota counts CHAINS, established
+            # from 52 readings on this account plus the vendor's own
+            # wording -- but that is a server-side billing rule, and
+            # billing rules change with versions and account tiers. Every
+            # contract cap in this project now rests on it, so the day it
+            # stops being true should be loud rather than inferred months
+            # later from a subscription that quietly came back short.
+            #
+            # TWO CHECKS, because the precise one may never be available.
+            #
+            # PRECISE: own_option_used_quota is THIS connection's figure,
+            # so under the chain unit it should equal `chains` (8) and
+            # under a contract unit len(codes) (100). No other collector
+            # contributes to it, so the comparison is exact.
+            #
+            # WEAKER FALLBACK: option_used_quota is the whole account's, shared
+            # with every other collector, so it is legitimately larger than
+            # our own chains and cannot be compared to a small contract
+            # count -- one contract in one chain sits below an account
+            # figure of 16 every normal session. The fallback therefore
+            # only speaks when our contract count is several times our
+            # chain count, which is where the two units separate.
+            #
+            # Both checks require len(codes) > chains. With one contract in
+            # one chain the two hypotheses predict the SAME number and
+            # there is nothing to discriminate; firing there would be an
+            # alarm with no power behind it.
+            unit_alarm = None
+            if chains and codes and len(codes) > chains:
+                if own_opt:                       # 0 or None: not filled
+                    if own_opt >= len(codes):
+                        unit_alarm = (
+                            f"own_option_used={own_opt} has reached this "
+                            f"connection's CONTRACT count ({len(codes)}) "
+                            f"while it holds {chains} chains")
+                elif (opt_used is not None and opt_used >= len(codes)
+                        and len(codes) >= _UNIT_GUARD_MIN_RATIO * chains):
+                    unit_alarm = (
+                        f"option_used={opt_used} (account-wide) has reached "
+                        f"this collector's CONTRACT count ({len(codes)}) "
+                        f"while it holds {chains} chains; own_option_used "
+                        f"was not reported so this is the weaker reading")
+            if unit_alarm:
+                log.warning(
+                    "telemetry: THE QUOTA UNIT MAY HAVE CHANGED. %s. Under "
+                    "the chain unit that cannot happen. If it is real, every "
+                    "contract cap in option_window rests on a rule that no "
+                    "longer holds -- stop and re-measure before trusting the "
+                    "next session.", unit_alarm)
             # NOT a warning on theirs > 0. The tick and order-book
             # collectors connect to this same OpenD (127.0.0.1:11111) and
             # their subscriptions count toward total_used but not toward
@@ -1191,6 +1466,16 @@ def log_telemetry(ctx, codes: list[str], last_greeks: dict, state: dict) -> None
                             "(%s), which cannot happen in one response -- "
                             "treat these quota figures as unreliable",
                             mine, total)
+            # The same impossibility on the option budget. Without this a
+            # contradictory pair prints as a quiet negative other_chains,
+            # and a negative count of someone else's chains reads as a
+            # rounding oddity rather than as two fields disagreeing.
+            if other_chains is not None and other_chains < 0:
+                log.warning("telemetry: own_option_used (%s) exceeds "
+                            "option_used (%s), which cannot happen in one "
+                            "response -- treat the chain figures as "
+                            "unreliable, including the unit guard's",
+                            own_opt, opt_used)
             if live < len(codes):
                 log.warning("telemetry: %d of %d requested contracts are NOT "
                             "in the subscription list", len(codes) - live,
@@ -1275,10 +1560,14 @@ def calibration_advice(store: OptionTickStore, session: str,
     that is wrong and one that is merely unproven, and only where the reading
     is a FACT rather than an estimate:
 
-      * asked vs listed is a fact. If OpenD listed fewer contracts than were
-        requested, the account-wide quota was over-committed and this code's
-        share is too high -- no amount of further sessions makes that more
-        true.
+      * asked vs listed is a fact: OpenD either listed what was requested or
+        it did not, and no amount of further sessions changes that reading.
+        What it MEANS is no longer a fact. It used to be read as "the
+        account-wide quota was over-committed, lower this code's share",
+        and that rested on a 200-CONTRACT budget which does not exist --
+        the account rations chains and three underlyings spend 24 of 200.
+        A shortfall is now an unexplained event to investigate, not a
+        parameter to turn down.
       * candidates vs slots is a fact about whether the pre-filter is even
         binding. With 2,288 candidates for 60 slots the band cannot be too
         narrow in any way that matters, whatever the volume did. Measured on
@@ -1335,12 +1624,13 @@ def calibration_advice(store: OptionTickStore, session: str,
     elif chk["listed"] < chk["asked"]:
         out.append(f"  quota     asked {chk['asked']}, listed "
                    f"{chk['listed']} -- {chk['asked'] - chk['listed']} short")
-        out.append(f"  -> the account-wide quota was over-committed; lower "
-                   f"this code's share to {chk['listed']} or lower another "
-                   f"code's")
+        out.append(f"  -> UNEXPLAINED. Not the account quota: that counts "
+                   f"chains, not contracts, and is barely touched. Check "
+                   f"transport, delisted contracts, and the eviction note "
+                   f"in log_telemetry. Do NOT lower a code's share.")
     else:
         out.append(f"  quota     asked {chk['asked']}, listed "
-                   f"{chk['listed']} -- the split held")
+                   f"{chk['listed']} -- all listed")
         if summary.get("caught_nothing"):
             out.append(f"  -> {summary['caught_nothing']} contracts traded "
                        f"and we caught nothing, with the full list "
@@ -1533,21 +1823,27 @@ def lock_name(code: str) -> str:
 
 def _parse_args(argv=None):
     p = argparse.ArgumentParser(description="Option tape + greeks collector")
-    p.add_argument("--code", default="US.SOXL", help="underlying (default US.SOXL)")
+    # The scheduler always passes --code explicitly, so this default only
+    # fires on a hand-run. It said US.SOXL until 2026-11-29, which by then
+    # was a name nobody collects.
+    p.add_argument("--code", default="US.QQQ", help="underlying (default US.QQQ)")
     # 80, not 30: at +/-30% the selection reached 35-43% of the chain's
     # delta-weighted flow, and +/-50% already covers 97.8% of a single
     # expiry's volume even on a -31.8% day. The window is a pre-filter now;
     # the quota is what actually bounds the set.
     p.add_argument("--pct", type=float, default=80.0,
                    help="pre-filter: strikes within +/-PCT%% of spot (default 80)")
-    # The quota is ACCOUNT-WIDE, so collecting two underlyings at once means
-    # dividing it -- the scheduler passes each collector its share. Left at
-    # the default, one collector asks for the whole account budget, which is
-    # correct for one underlying and wrong for two.
-    p.add_argument("--quota", type=int, default=_QUOTA,
-                   help=f"subscribe at most QUOTA contracts (default "
-                        f"{_QUOTA}, the WHOLE account-wide limit -- divide "
-                        f"it when collecting more than one underlying)")
+    # NOT a share of an account budget, which is what this said while the
+    # contract count was mistaken for `option_remain_quota`. The account
+    # budget is counted in chains and three underlyings spend 24 of 200, so
+    # there is nothing to divide. This is a per-underlying cap on how much
+    # tape, greeks and disk one collector may take on.
+    p.add_argument("--quota", type=int, default=_CONTRACTS_PER_CODE,
+                   help=f"subscribe at most QUOTA contracts for THIS "
+                        f"underlying (default {_CONTRACTS_PER_CODE}; a local "
+                        f"cap on tape and disk, not an account limit -- the "
+                        f"account's own option budget is {_CHAIN_QUOTA} "
+                        f"CHAINS and is nowhere near binding)")
     p.add_argument("--no-backfill", action="store_true",
                    help="skip the get_rt_ticker catch-up after subscribing")
     p.add_argument("--days", type=int, default=45,
@@ -1730,7 +2026,18 @@ def main(argv=None) -> int:
         codes = [c["code"] for c in contracts]
 
         state: dict = {"last_tick_time": None, "first_tick_done": False,
-                      "t0": time_mod.time()}
+                      "t0": time_mod.time(),
+                      # The chain count from the API's OWN expiry field,
+                      # recorded once here because this is the only place
+                      # it is known for certain. log_telemetry can also
+                      # parse expiries back out of the contract codes, but
+                      # that is a fallback: an OCC-adjusted root (SOXL1,
+                      # QQQ1, created by a split or a special dividend)
+                      # does not match the code pattern, and the parser
+                      # answering "unknown" switches the quota unit guard
+                      # off for the whole session with only a `?` in the
+                      # log to show for it.
+                      "chains": len({c["expiry"] for c in contracts})}
         # Checked, because the failure is otherwise completely silent:
         # set_handler returns RET_ERROR for anything isinstance() rejects and
         # the subscribe below still succeeds, so the collector runs all day,
