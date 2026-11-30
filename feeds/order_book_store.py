@@ -419,7 +419,37 @@ class OrderBookStore:
                       key=lambda g: g[0]["ts"])
 
     def latest_ts(self, code: str | None = None) -> datetime | None:
-        """Newest snapshot timestamp, for *code* or across every code."""
+        """Newest snapshot timestamp, for *code* or across every code.
+
+        PASS A CODE. The index is (code, ts), so the per-code form seeks
+        straight to the answer, while the global form has to walk every
+        code's run of the covering index to find out which one holds the
+        maximum. EXPLAIN QUERY PLAN prints SEARCH ... USING COVERING
+        INDEX for both, which reads reassuringly and is not: the proof
+        that the global form cannot avoid the walk is that SELECT
+        DISTINCT code alone costs 299 ms. Measured 2026-11-29 on
+        2,745,567 rows / 7.6 GB:
+
+            latest_ts("US.SOXL")   0.01-0.5 ms
+            latest_ts()            320-347 ms warm, about 60 s COLD
+
+        The cold figure is a single observation on one machine -- E: is a
+        7200 rpm spinning disk and the box has 31.8 GB of RAM, enough for
+        the whole file to stay in the page cache once it is warm. Treat
+        it as "about a minute", not as a measurement to five digits.
+
+        Cold is not the rare case: it is every process that starts before
+        the page cache is warm. The scheduler's collector watchdog called
+        the global form on the Tk main thread and froze the window for
+        roughly a minute at launch; it now runs a per-code MAX(ts) of its
+        own, at 0.6-6.6 ms including opening and closing the connection.
+        Nothing on a UI thread may call this without a code.
+
+        No cheap global maximum exists here: GROUP BY code costs 428-500
+        ms and SELECT DISTINCT code 299-344 ms. A caller that needs the
+        newest across names should pass each code it knows and take the
+        max of those -- two seeks instead of one walk.
+        """
         if code:
             r = self._con.execute(
                 "SELECT MAX(ts) FROM ob_snapshots WHERE code = ?",
@@ -430,7 +460,14 @@ class OrderBookStore:
         return datetime.fromisoformat(r[0]) if r and r[0] else None
 
     def earliest_ts(self, code: str | None = None) -> datetime | None:
-        """Oldest snapshot timestamp, for *code* or across every code."""
+        """Oldest snapshot timestamp, for *code* or across every code.
+
+        SAME TRAP AS latest_ts -- read its docstring. MIN over ts with no
+        code in the predicate walks the covering index exactly as MAX
+        does. Every caller today passes a code, so this is not a live
+        bug; it is the other half of a pair, and only one half had a
+        warning when the pair cost a minute of frozen UI.
+        """
         if code:
             r = self._con.execute(
                 "SELECT MIN(ts) FROM ob_snapshots WHERE code = ?",

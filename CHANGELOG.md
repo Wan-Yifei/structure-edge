@@ -1,5 +1,100 @@
 # Changelog
 
+## v0.107.1 - scheduler 启动卡死:一次 62 秒的查询跑在 Tk 主线程上 (2026-11-29)
+
+patch 级。两个 bug,都在采集器看门狗里,都是「两个时间原点混在一起」的形状。
+
+### 1. UI 卡死 —— 全局 MAX(ts) 跑在画界面的线程上
+
+py-spy 打在冻住的进程上,主线程在:
+
+```
+latest_ts            (feeds/order_book_store.py)
+_ob_db_stale_minutes (analysis/scheduler.py)
+_watchdog_collectors (analysis/scheduler.py)
+mainloop             (tkinter)
+```
+
+`SELECT MAX(ts) FROM ob_snapshots`,**谓词里没有 code**,274 万行 / 7.6 GB,
+每 15 个 scheduler tick 一次。实测:
+
+| 查询 | 冷缓存 | 热缓存 |
+|---|---|---|
+| `SELECT MAX(ts)` | **约 60 秒** | 320–347 ms |
+| `MAX(ts) WHERE code=?` | — | 0.01–0.5 ms |
+| 开连接 + 两次 seek + 关 | — | 0.6–6.6 ms |
+
+索引是 `(code, ts)`,不给 code 就没法 seek。`EXPLAIN QUERY PLAN` 两种写法都印
+`SEARCH ... USING COVERING INDEX`,看着像能 seek,其实不能 —— 证据是单独一句
+`SELECT DISTINCT code` 就要 299 ms。`GROUP BY code` 428–500 ms,也没有便宜的
+全局最大值。
+
+冷缓存不是罕见情况,**正是启动时的状态**,也正是报「未响应」的时刻。那个 60 秒
+是**单次观测**:E: 是 7200 rpm 机械盘,机器 31.8 GB 内存,所以 7.6 GB 的文件
+一旦暖起来就整个待在 page cache 里 —— 这也解释了为什么这个 bug 存在这么久没人
+碰到。当成「大约一分钟」,别当成五位有效数字。
+
+**第一版修法被审核打回。**当时跟着 tick 那一侧走,改读 WAL 文件的 mtime
+(0.0069 ms)。mtime 扛得住几种显而易见的假阳性 —— 只读连接进出不会动它,空
+DELETE + commit 也不会。它死在一个**不是假设的假阴性**上:
+`order_book_collector` 每个看门狗 tick 都 prune 一次,**和有没有新快照无关**,
+而删掉行的 prune 会 commit、会脏 WAL。11-29 的日志里 OB 采集器报了 38 次
+`NO DATA ... reconnecting`,同时连续十小时每小时 prune 约 5 次 —— 大约每 12
+分钟写一次,而阈值是 15 分钟。**mtime 口径会在它唯一该起作用的场景里把 OB
+僵尸检测关掉。**
+
+所以两边都改成**按 code 问数据**:`MAX(ts) WHERE code = ?`,code 取自
+`cfg["targets"]`。一个函数、一把尺子,而不是 OB 降级到 tick 的口径。
+
+### 2. 看门狗把文件的年龄算到了进程头上
+
+11-29 一天 **1,481 次** tick 采集器重启,10:26:56 到 19:58:08,约每 15 秒一次。
+
+10:26:42 scheduler 启动,`session_status` 在**周日上午**答 `[REGULAR] Session
+ACTIVE`,采集器被拉起;周日上午美股不成交,`ticks.db` 里最新一行还是周五的,
+看门狗读出 877 分钟(傍晚涨到 1,448)→ 重启 → 新进程读到同一个数 → 15 秒后再来。
+
+**调阈值没用,那个数涨到了 1,448。**加的是一个条件:进程自身 uptime 必须也
+≥ 阈值。15 秒前刚起来的采集器,不可能是「30 分钟没写」的那个。
+
+这同时是刹车:重启后进程计时归零,下一次最快要等满一个阈值。用真实的
+`_watchdog_collectors` 驱动 10 小时,**重启从每 15 秒一次降到每 30 分钟一次**。
+**不是归零** —— 要真正终结它,得让 session 机制别在周日上午报 REGULAR。
+
+### 更正两条先前写错的说法
+
+- 先前把这场风暴归给「20:00 隔夜盘开盘」。日志说反了:风暴**结束**于 19:58,
+  正好是真隔夜盘开盘的时刻;触发它的是 10:26 周日上午的 REGULAR。
+- 先前说「每两分钟一次」。实测每 15 秒一次(日志里每小时 231 条)。
+
+因此**「日历闸门已被证据排除」这个说法作废**。全量日志里 400 次以上的风暴有 51
+天,46 天是周五/周六/周日,余下 5 个工作日里两个是美股假日(06-18 Juneteenth、
+09-07 劳动节);`session_status` 里没有任何星期或假日判断。本次不加日历闸门 ——
+那是 session 机制的行为改动,不是看门狗的修复 —— 但它没有被排除。
+
+### 测试
+
+新增 `tests/analysis/test_collector_watchdog_cost.py`,35 条。21 个变异体全部被
+咬住,其中 6 个是**调用点**变异(两个 `% 15` 分支各自退回原条件、传错 key、传错
+阈值、launcher 不记 `_launched_at`、看门狗每 tick 刷新 `_launched_at`)——
+这 6 个在只测纯函数的上一版测试下**全部存活**,而最后两个会静默关掉整个僵尸检测。
+
+同时删掉一条**恒真**的结构断言:`"_ob_db_stale_minutes("` 这个字符串本身就包含
+`"_db_stale_minutes("`,所以「两个 wrapper 都委托给同一个实现」的检查对修复前的
+源码也返回 True。改成比较两个 wrapper 的字节码。
+
+全量套件 2905 过 / 1 挂。挂的是
+`test_opt_flow_view.py::TestTheOptionRowHasAHoverReadout` 里既有的顺序依赖:该
+文件不 import 本次改动的任何模块,单独跑那条通过,单独跑那个 class 挂的是**另一
+条**。与本次无关,另记 TODO。
+
+### 已知、本次有意不修
+
+- `OrderBookStore(read_only=True)` 其实不只读 —— 两个分支调同样的 `connect()`
+- `_db_stale_minutes` 把一切异常吞成 `None`,而 `None` = 不重启,且完全静默
+- 看门狗写死库文件名,采集器收 `--db`;路径一改看门狗就静默失明
+- `session_status` 周日 19:50 报 `afterhours` ACTIVE
+
 ## v0.107.0 - 期权配额的单位一直是「链」不是「合约」;SPY 顶掉 SOXL (2026-11-29)
 
 minor 级。一个被当成事实用了一个月的常数是错的,而且它**自己造出了它要解决的

@@ -21,6 +21,7 @@ from tkinter import ttk, messagebox
 from datetime import datetime, time, timedelta, timezone
 import threading
 import time as time_mod
+from typing import Sequence
 
 import signal
 import os
@@ -152,6 +153,18 @@ def _kill_with_me(pid: int) -> None:
 # ── Paths ─────────────────────────────────────────────────────────────────────
 CONFIG_PATH = pathlib.Path(__file__).parent.parent / "config" / "schedule.json"
 LOG_PATH    = pathlib.Path(__file__).parent.parent / "logs" / "analysis" / "scheduler.log"
+
+#: Which table carries the collector's rows, per database file. The
+#: watchdog needs this because it asks "did this collector write?" with a
+#: per-code seek rather than a global maximum -- see _db_stale_minutes.
+#: The file names are the watchdog's own convention; the collectors take
+#: a --db argument and nothing checks the two agree. If a path ever moves,
+#: the watchdog goes silently blind, which is the failure shape of this
+#: whole area. Not fixed here, recorded so the next reader sees it.
+_WATCHDOG_TABLE = {
+    "ticks.db":      "ticks",
+    "order_book.db": "ob_snapshots",
+}
 
 # ── Colours (match orderflow palette) ────────────────────────────────────────
 BG_DARK  = "#1a1a2e"
@@ -1697,7 +1710,7 @@ class SchedulerApp(tk.Tk):
             self._tick_stale_ticks = getattr(self, "_tick_stale_ticks", 0) + 1
             if self._tick_stale_ticks % 15 == 0:   # check every ~15 scheduler ticks
                 stale = self._tick_db_stale_minutes()
-                if stale is not None and stale > 30:
+                if self._zombie_suspect("tick", stale, 30):
                     self._log(
                         f"Tick collector zombie (no DB writes for {stale:.0f} min) — restarting"
                     )
@@ -1730,7 +1743,7 @@ class SchedulerApp(tk.Tk):
                 self._ob_stale_ticks = getattr(self, "_ob_stale_ticks", 0) + 1
                 if self._ob_stale_ticks % 15 == 0:   # check every ~15 scheduler ticks
                     stale = self._ob_db_stale_minutes()
-                    if stale is not None and stale > 15:
+                    if self._zombie_suspect("ob", stale, 15):
                         self._log(
                             f"OB collector zombie (no DB writes for {stale:.0f} min) — restarting"
                         )
@@ -1739,37 +1752,177 @@ class SchedulerApp(tk.Tk):
                         self._ob_stale_ticks = 0
                         self._launch_ob()
 
-    def _ob_db_stale_minutes(self) -> float | None:
-        """Return minutes since the last OB DB write, or None if DB unreachable."""
-        db_path = pathlib.Path(__file__).parent.parent / "db" / "order_book.db"
+    def _zombie_suspect(self, key: str, stale: float | None,
+                        threshold_min: float) -> bool:
+        """Is this collector alive but not writing, and old enough to tell?
+
+        THE SECOND CONDITION IS THE POINT. The staleness figure is the age
+        of the newest ROW on the wall clock; the process is a separate
+        thing with its own birth. Comparing them without checking the
+        process is at least as old as the threshold mixes two time
+        origins: a collector started fifteen seconds ago cannot be the one
+        that has not written for thirty minutes, yet it was being
+        restarted for it.
+
+        2026-11-29: 1,481 tick-collector restarts between 10:26:56 and
+        19:58:08, about one every fifteen seconds (231 per hour in the
+        log). The scheduler started at 10:26:42 on a Sunday morning and
+        session_status answered `[REGULAR] Session ACTIVE`, so collectors
+        were launched; no US equity trades on a Sunday morning, so
+        ticks.db still held Friday's newest row and the watchdog read 877
+        minutes, rising through the day to 1,448. Restart, new process,
+        same reading, fifteen seconds later.
+
+        Raising the threshold cannot fix that: the figure reached 1,448.
+
+        READ THAT PARAGRAPH BEFORE BLAMING THE OVERNIGHT SESSION. An
+        earlier version of this docstring said the storm began when
+        `overnight` opened at 20:00 ET, and used that to argue a calendar
+        gate would be wrong. The log says otherwise -- the storm ENDED at
+        19:58, right as the real overnight session opened. The trigger was
+        REGULAR being ACTIVE at 10:26 on a Sunday. Across the whole log,
+        51 days have storms of 400+ restarts: 46 are Friday, Saturday or
+        Sunday, and of the five weekdays two are US market holidays
+        (2026-06-18 Juneteenth, 2026-09-07 Labor Day). session_status
+        (see above in this file) has no weekday or holiday test at all.
+
+        So a calendar gate is NOT ruled out by evidence -- it is simply
+        not what this change does, and it would be a behaviour change to
+        the session machinery rather than a fix to the watchdog. The
+        uptime condition below is correct independently of it: even on a
+        genuine trading session, a collector that has been up for fifteen
+        seconds is not the one that has been silent for thirty minutes.
+
+        `_launched_at` is monotonic and written in exactly three places,
+        all immediately after a successful Popen (_launch_tick,
+        _launch_ob, _launch_opt), and each launcher returns early when its
+        process is still alive. Nothing refreshes it per tick, so the
+        uptime this reads really is this process's.
+
+        THIS IS ALSO THE BRAKE, which is why the zombie path does not go
+        through `_collector_backoff_ok` / `_collector_failed` as the other
+        restart paths do. Review suggested it; it cannot work here. The
+        same branch calls `_collector_started` on every tick, and that
+        clears `_relaunch_tries`, so an escalation recorded by the zombie
+        path is wiped a second later. `_collector_failed` would also log
+        "did not survive 30s of startup", which is untrue of a process
+        that has been up for half an hour.
+
+        WHAT THE BRAKE IS WORTH, as a number rather than a claim: after a
+        restart the process clock starts at zero, so a second restart
+        cannot come before a full threshold has passed. Driving the real
+        _watchdog_collectors over a simulated 49.7 hours with a permanently
+        stale database gives 11,928 restarts before and 99 after -- one
+        every 30.1 minutes instead of one every 15 seconds, a 99.2% cut.
+        It does NOT reach zero, and nothing here claims it does. Ending
+        the loop outright needs the session machinery to stop calling a
+        Sunday morning REGULAR.
+        """
+        if stale is None or stale <= threshold_min:
+            return False
+        started = self._launched_at.get(key)
+        if started is None:
+            # Never launched by us this run: no birth to compare against,
+            # and the stale figure is about some earlier process.
+            return False
+        up_min = (time_mod.monotonic() - started) / 60.0
+        return up_min >= threshold_min
+
+    @staticmethod
+    def _db_stale_minutes(name: str, codes: Sequence[str]) -> float | None:
+        """Minutes since the newest row for any of *codes*, or None.
+
+        ONE function and ONE ruler for both collectors. They had one each
+        and the two drifted into answering the same question by different
+        means, which is what froze the UI.
+
+        WHY NOT A GLOBAL MAXIMUM. The order book side used to open the
+        store and run `SELECT MAX(ts) FROM ob_snapshots` -- no code in the
+        predicate -- on the Tk main thread, every 15 scheduler ticks.
+        Measured 2026-11-29 on 2,745,567 rows / 7.6 GB:
+
+            SELECT MAX(ts)                ~60 s cold, 320-347 ms warm
+            SELECT MAX(ts) WHERE code=?        0.01-0.5 ms
+            GROUP BY code                        428-500 ms
+            SELECT DISTINCT code                 299-344 ms
+
+        The index is (code, ts). EXPLAIN QUERY PLAN says SEARCH USING
+        COVERING INDEX, but with no code to seek on, SQLite must still
+        walk every code's run to find the global maximum -- which is why
+        even DISTINCT code costs 299 ms. There is no cheap global maximum
+        on this schema; the caller has to name its codes, so it does.
+
+        The cold figure is ONE observation on this machine: E: is a
+        ST2000DM001 (2 TB 7200 rpm spinning disk) and the box has 31.8 GB
+        of RAM, so the whole file sits in the page cache once warm. That
+        is why the freeze only ever showed at launch, and why nobody hit
+        it for as long as the code existed. Treat it as "about a minute",
+        not as a precise number.
+
+        WHY NOT THE FILE'S mtime, which the tick side used to use and
+        which an earlier version of this fix extended to both. It is
+        0.0069 ms and it survives the obvious false positives -- a reader
+        opening and closing does not touch it, and an empty DELETE plus
+        commit does not either. It fails on a false NEGATIVE that is not
+        hypothetical: order_book_collector prunes on EVERY watchdog tick,
+        independent of whether any snapshot arrived, and a prune that
+        deletes rows commits and dirties the WAL. In the 2026-11-29 log
+        the OB collector logged 38 `NO DATA ... reconnecting` warnings and
+        kept pruning ~5 times an hour for ten hours straight -- a write
+        roughly every 12 minutes against a 15-minute threshold. Under the
+        mtime ruler the OB zombie check would have been switched off in
+        exactly the situation it exists for.
+
+        WHAT THIS MEASURES: that a target has rows with a recent ts. A
+        code that has never traded contributes nothing (SPY, before its
+        first session, returns NULL here); if NO code has a row, the
+        answer is None, meaning unknown, and the watchdog does not act on
+        it. That is deliberate -- see _zombie_suspect, where None is the
+        one input that can never cause a restart.
+        """
+        table = _WATCHDOG_TABLE.get(name)
+        if table is None:
+            return None
+        db_path = pathlib.Path(__file__).parent.parent / "db" / name
         if not db_path.exists():
             return None
+        con = None
         try:
-            from feeds.order_book_store import OrderBookStore
-            with OrderBookStore(db_path, read_only=True) as store:
-                last_ts = store.latest_ts()
-            if last_ts is not None:
-                return (datetime.now() - last_ts).total_seconds() / 60
+            # Opened writable, as the old path was: a `mode=ro` URI cannot
+            # open a WAL database when no other connection holds it, which
+            # is precisely the dead-collector case. query_only is the guard
+            # that matters. Measured open + two seeks + close: 0.6-6.6 ms.
+            con = sqlite3.connect(str(db_path), timeout=0.5)
+            con.execute("PRAGMA query_only = 1")
+            newest = None
+            for code in codes:
+                row = con.execute(
+                    f"SELECT MAX(ts) FROM {table} WHERE code = ?", (code,)
+                ).fetchone()
+                if row is None or row[0] is None:
+                    continue
+                ts = datetime.fromisoformat(row[0])
+                if newest is None or ts > newest:
+                    newest = ts
+            if newest is None:
+                return None
+            return (datetime.now() - newest).total_seconds() / 60
         except Exception:
-            pass
-        return None
+            return None
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    def _ob_db_stale_minutes(self) -> float | None:
+        return self._db_stale_minutes(
+            "order_book.db", self.cfg.get("targets", []))
 
     def _tick_db_stale_minutes(self) -> float | None:
-        """Return minutes since the last tick DB write, using WAL file mtime.
-
-        Checking the WAL file modification time is O(1) and avoids slow queries
-        on the large ticks.db.  Falls back to the main DB file when WAL is absent.
-        """
-        db_path = pathlib.Path(__file__).parent.parent / "db" / "ticks.db"
-        if not db_path.exists():
-            return None
-        try:
-            wal = db_path.parent / (db_path.name + "-wal")
-            check = wal if (wal.exists() and wal.stat().st_size > 0) else db_path
-            import time as _time
-            return (_time.time() - check.stat().st_mtime) / 60
-        except Exception:
-            return None
+        return self._db_stale_minutes(
+            "ticks.db", self.cfg.get("targets", []))
 
     # ── Collector subprocess ──────────────────────────────────────────────────
 
