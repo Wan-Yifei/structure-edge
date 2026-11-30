@@ -327,7 +327,27 @@ def _bs_gamma(S: np.ndarray, K: np.ndarray, T: np.ndarray, sigma: np.ndarray, r:
 
 
 def zero_gamma(df: pd.DataFrame) -> float | None:
-    """Find the hypothetical spot price where total dealer GEX flips sign.
+    """The Zero Gamma level, or None. zero_gamma_detail says why None."""
+    return zero_gamma_detail(df)[0]
+
+
+def zero_gamma_detail(df: pd.DataFrame) -> tuple[float | None, str]:
+    """Find the hypothetical spot price where total dealer GEX flips sign,
+    and say why when there is no such price.
+
+    The second element is "" when a level was found, and otherwise a phrase
+    short enough for a status bar. It exists because the three None exits
+    below are three different states of the world, and every surface drew
+    them the same way: nothing on the chart and nothing said, which is also
+    what a chain that has not arrived yet looks like.
+
+    The expired-expiry exit is not a corner case. Measured 2026-11-30: once
+    an expiry's close has passed, _t_years returns NaN by design, dropna
+    empties the frame, and this answers None -- while the walls and net_gex,
+    which use the broker's own gamma and never touch T, keep returning
+    numbers. So the fetch reports success, the walls draw, and this one line
+    disappears on its own. A half session (13:00, e.g. 2026-11-27) does the
+    same thing three hours earlier.
 
     This mirrors how brokers (e.g. moomoo's own Gamma Exposure chart) define
     "Zero Gamma": reprice every option's gamma via Black-Scholes at a grid of
@@ -342,7 +362,7 @@ def zero_gamma(df: pd.DataFrame) -> float | None:
         (df["option_implied_volatility"] > 0) & (df["option_strike_price"] > 0)
     ].copy()
     if rows.empty:
-        return None
+        return None, "no contract carries an IV"
 
     now = datetime.now(_ET)
 
@@ -387,7 +407,7 @@ def zero_gamma(df: pd.DataFrame) -> float | None:
     rows["t_years"] = rows["strike_time"].map(_t_years)
     rows = rows.dropna(subset=["t_years"])
     if rows.empty:
-        return None
+        return None, "expiry already closed"
 
     K     = rows["option_strike_price"].to_numpy()
     T     = rows["t_years"].to_numpy()
@@ -405,8 +425,8 @@ def zero_gamma(df: pd.DataFrame) -> float | None:
         y1, y2 = float(total[i]), float(total[i + 1])
         if y1 * y2 <= 0 and y1 != y2:
             x1, x2 = float(grid[i]), float(grid[i + 1])
-            return x1 - y1 * (x2 - x1) / (y2 - y1)
-    return None
+            return x1 - y1 * (x2 - x1) / (y2 - y1), ""
+    return None, f"no crossing in ${K.min():.0f}-${K.max():.0f}"
 
 
 # Hedging demand as a share of average daily volume, and what that is worth.
@@ -522,6 +542,10 @@ def build_gex_stats(df: pd.DataFrame, by_strike: pd.DataFrame,
     else:
         hedge_peak_strike, hedge_peak = float("nan"), 0.0
 
+    # One call for two fields. Asking zero_gamma() for the level and then
+    # zero_gamma_detail() for the note would redo the whole BS grid search.
+    zg, zg_note = zero_gamma_detail(df)
+
     return {
         "spot": spot,
         "avg_vol": avg_vol,
@@ -541,7 +565,10 @@ def build_gex_stats(df: pd.DataFrame, by_strike: pd.DataFrame,
         "total_pct": _pct(total_sh),
         "net_gex": net_gex,
         "stable": net_gex >= 0,
-        "zero_gamma": zero_gamma(df),
+        "zero_gamma": zg,
+        # Why there is no level, or "" when there is one. Every surface that
+        # can show the level has to be able to show this instead.
+        "zero_gamma_note": zg_note,
         "call_wall": call_wall,
         "call_wall_v": call_wall_v,
         "put_wall": put_wall,
@@ -903,7 +930,10 @@ def main() -> None:
         stats = build_gex_stats(df, by_strike, spot, avg_vol,
                                 coverage["expiries_ok"], coverage)
 
-        zg_str = f"${stats['zero_gamma']:.2f}" if stats["zero_gamma"] else "none in range"
+        # "none in range" used to stand for all three ways of having no
+        # level, including an expiry that simply closed. Print the reason.
+        zg_str = (f"${stats['zero_gamma']:.2f}" if stats["zero_gamma"] is not None
+                  else stats.get("zero_gamma_note") or "none in range")
         print(f"\n  Net GEX    : {_fmt(_per_pct(stats['net_gex']))} sh/1%  "
               f"{'▲ Stabilizing' if stats['stable'] else '▼ Destabilizing'}", flush=True)
         print(f"  Zero Gamma : {zg_str}  (gamma flip strike)", flush=True)

@@ -2575,6 +2575,9 @@ class OptionChainFetcher(QThread):
                 "call_walls":   call_walls,   # [{"strike":, "gex":}, ...] strongest first
                 "put_walls":    put_walls,
                 "zero_gamma":   stats["zero_gamma"],
+                # Why there is no level. Without it the chart cannot tell an
+                # expiry that closed from a chain that never arrived.
+                "zero_gamma_note": stats.get("zero_gamma_note", ""),
                 "net_gex":      stats["net_gex"],
                 "coverage":     coverage,
                 "expiries":     coverage["expiries_ok"],
@@ -5418,9 +5421,20 @@ class TradeViewerQt(QMainWindow):
         self._option_prev_volumes  = result["volumes"]
         ts_str = result["computed_at"].strftime("%H:%M:%S")
         note = coverage_note(result.get("coverage"))
-        self._option_status_lbl.setText(
-            f"options: updated {ts_str}" if not note
-            else f"options: {ts_str}  {note}")
+        # The Zero Gamma level goes in the text, not only on the chart. The
+        # chart line is added with ignoreBounds=True and the Y range follows
+        # the visible candles, so a level just outside that band is drawn and
+        # not seen -- which looks exactly like no level at all. Measured
+        # 2026-11-30 on QQQ: RTH-only put the band at 653.22-658.69 with the
+        # level at 651.63, off screen by $1.59, while including premarket
+        # brought it back. When there is no level, say which of the three
+        # reasons it was instead of leaving the line silently absent.
+        zg = result.get("zero_gamma")
+        zg_str = (f"ZG {zg:.2f}" if zg is not None
+                  else f"ZG: {result.get('zero_gamma_note') or 'none'}")
+        bits = [f"options: updated {ts_str}" if not note
+                else f"options: {ts_str}  {note}", zg_str]
+        self._option_status_lbl.setText("  ".join(bits))
         if self._ind("option_walls") and self._klines is not None:
             self._clear_option_wall_items()
             self._draw_option_walls(self._klines)

@@ -297,3 +297,48 @@ class TestThePartialBannerRidesAlong:
 
         win._clear_option_wall_items()
         assert _drawn(win) == 0
+
+
+class TestTheStatusLineCarriesTheZeroGammaState:
+    """The line on the chart is not enough to tell the three states apart.
+
+    It is added with ignoreBounds=True while the Y range follows the visible
+    candles, so a level just outside that band is drawn and not seen, which
+    looks exactly like no level at all. Measured 2026-11-30 on QQQ: an
+    RTH-only window put the band at 653.22-658.69 with the level at 651.63 --
+    off screen by $1.59 -- while including premarket brought it back. The
+    status text is the surface that cannot go off screen.
+    """
+
+    def test_the_level_is_in_the_text_when_there_is_one(self, win):
+        win._on_option_fetch_ready(_cache())
+        assert "ZG 100.00" in win._option_status_lbl.text(), (
+            win._option_status_lbl.text())
+
+    def test_a_closed_expiry_says_so_rather_than_going_quiet(self, win):
+        data = _cache()
+        data["zero_gamma"] = None
+        data["zero_gamma_note"] = "expiry already closed"
+        win._on_option_fetch_ready(data)
+        text = win._option_status_lbl.text()
+        assert "expiry already closed" in text, text
+        assert "updated" in text, (
+            "the fetch DID succeed -- saying only that the level is missing "
+            "would read as a failed fetch: " + text)
+
+    def test_a_missing_crossing_is_not_worded_like_a_closed_expiry(self, win):
+        data = _cache()
+        data["zero_gamma"] = None
+        data["zero_gamma_note"] = "no crossing in $90-$110"
+        win._on_option_fetch_ready(data)
+        closed_wording = "expiry already closed"
+        assert closed_wording not in win._option_status_lbl.text()
+        assert "no crossing" in win._option_status_lbl.text()
+
+    def test_an_old_cache_without_the_field_does_not_raise(self, win):
+        """_cache() entries pickled by an older build have no note key."""
+        data = _cache()
+        data["zero_gamma"] = None
+        data.pop("zero_gamma_note", None)
+        win._on_option_fetch_ready(data)
+        assert "ZG" in win._option_status_lbl.text()
