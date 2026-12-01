@@ -116,6 +116,32 @@ class TestItNeverSkipsAPushTheAxisNeeds:
         GUARD(axis, T1)
         assert axis._tickLevels == T1
 
+    def test_positions_moving_under_identical_labels_still_pushes(self, axis):
+        """Comparing the LABELS is not the same as comparing the list.
+
+        The subplots are why. _set_xaxis_ticks sends the main plot real
+        time strings but sends every subplot
+        pos_only = [(i, "") for i, _ in ticks] -- every label is the empty
+        string, so the positions carry all of the information. A guard
+        that compared labels and ignored positions would skip those
+        pushes for as long as the tick count held, and the subplots'
+        grid lines would stay where the bars used to be.
+
+        It is written out here because that mutation passed all of
+        test_liqhm_tick_guard.py and every other test in this file: in
+        the heatmap window the two comparisons do behave the same, which
+        is exactly how a wrong guard gets shipped from the other side.
+        """
+        before = [[(0, ""), (10, ""), (20, "")]]
+        after = [[(0, ""), (11, ""), (22, "")]]
+        GUARD(axis, before)
+        axis.picture = object()
+
+        GUARD(axis, after)
+
+        assert axis.picture is None
+        assert axis._tickLevels == after
+
     def test_a_renamed_private_attribute_pushes_every_time(self, axis):
         """Degrade to the old behaviour, not to a wrong skip."""
         GUARD(axis, T1)
@@ -197,6 +223,40 @@ class TestTheCallSiteRoutesThroughIt:
 
         assert {row: ax.picture for row, ax in axes.items()} == {
             row: None for row in self.ROWS}
+
+    def test_a_restep_that_moves_every_tick_pushes_all_seven(self, qapp):
+        """The realistic form of the labels-vs-list case, end to end.
+
+        step is max(1, n // 10), so 100 bars put ticks on 0, 10 ... 90
+        and 110 bars put them on 0, 11 ... 99: ten ticks both times, not
+        one of them in the same place. The LABELS are identical -- the
+        stub's bars are one second apart, so both lists read six
+        "11-30 09:00" then four "11-30 09:01" -- which means a guard
+        comparing labels alone would skip all seven axes, main plot
+        included, and leave visible time labels pinned to the wrong bars.
+        """
+        stub, short = self._viewer(qapp, 100)
+        stub._set_xaxis_ticks(short)
+        axes = {row: getattr(stub, f"_plot_{row}").getAxis("bottom")
+                for row in self.ROWS}
+        before = [[lbl for _, lbl in ax._tickLevels[0]]
+                  for ax in axes.values()]
+        for ax in axes.values():
+            ax.picture = object()
+
+        _, longer = self._viewer(qapp, 110)
+        stub._set_xaxis_ticks(longer)
+
+        after = [[lbl for _, lbl in ax._tickLevels[0]]
+                 for ax in axes.values()]
+        assert after == before, (
+            "the premise is gone: a label changed, so this no longer "
+            "isolates the position comparison")
+        assert {row: ax.picture for row, ax in axes.items()} == {
+            row: None for row in self.ROWS}
+        assert [pos for pos, _ in
+                stub._plot_c.getAxis("bottom")._tickLevels[0]] == [
+            0, 11, 22, 33, 44, 55, 66, 77, 88, 99]
 
     def test_the_main_plot_keeps_its_labels_and_subplots_do_not(self, qapp):
         """The guard must not change what lands on the axes."""

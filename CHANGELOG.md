@@ -1,5 +1,111 @@
 # Changelog
 
+## v0.107.10 - 热力图底轴也装上 tick 守卫,守卫搬进 analysis/qt_axis.py (2026-12-01)
+
+v0.107.4 给主图装的那条守卫生效了,**而它把画图的活推给了另一个窗口**。
+2026-12-01 上午整场探针(`scripts/viewer_probe_20261201_am_complete.log`)
+的收尾读数:
+
+```
+LiqHmWindow/PlotWidget#1   frames 36,678   invalidating 27,271 (74.4%)
+TradeViewerQt/chart        frames 17,601   invalidating    301 ( 1.7%)
+```
+
+主图从改前的 92.5% 掉到 1.7%,**v0.107.4 那条可证伪预言兑现了**。
+同一次读数的逐轴明细把 27,271 次里的 **27,269 次**单独记在
+`LiqHmWindow/PlotWidget#1/plot1/bottom` 一条轴上 —— 现在画得最多的是
+热力图,而它的 `setTicks` 没有守卫。
+
+### 主图能跳过的理由在这里不成立
+
+主图跳 98% 是因为 tick 列表几乎不动(`len(klines)` 整场 2701/2702)。
+热力图完全相反:`_add_column` 一满就 `pop(0)`,**固定下标上的 datetime
+每帧都不同** —— 比时间戳的守卫一次都不会触发。
+
+能重复的是**标签**(`strftime("%H:%M")`),只有列跨过整分钟才变;
+而 `_render_timer` 按 `_RENDER_COALESCE_MS = 100` 每 100 ms 烧一次,
+**和有没有新列到达无关**。两个速率互相独立,这就是全部的机制。
+
+真窗口实测(History 720、Col(s) 1,600 次 render):
+
+| | 真实 setTicks | 失效率 |
+|---|---|---|
+| 无守卫 | 600 / 600 | 100.0% |
+| 有守卫 | 5 / 600 | 0.8% |
+
+### 两处收回
+
+1. **「91.9%,而且 Col(s) 不影响这个数」收回。** 它来自一份**每列算一次
+   render** 的仿真,分母从一开始就是错的 —— 窗口的 render 由 100 ms
+   的 timer 驱动,和列无关。在那个错口径下把 Col(s) 扫全程,
+   12 和 60 给的是 **0.0%**;1 和 5 相等只是 `max_cols=720` 下的算术
+   巧合,不是原注释写的「十个标签同时翻、两个效应抵消」。
+   真正不随 render 速率变的是**推送的绝对次数**:同一段里
+   1 / 5 / 10 / 20 renders-per-column 都是 106 次,变的只有分母。
+
+2. **v0.107.4 里引用的那个 null bench 不存在。** 当时写的是「同样的冗余
+   `setTicks` 从热力图窗口拿掉过一次,实测差异不超过 bench 自身噪声」,
+   引 `test_axis_cache.py::test_the_time_axis_under_real_renders` 为据。
+   复核发现它用的 fixture `_code=""`、`_col_ts` 为空、`_bin_size=0.0`,
+   `_render` 第一行就 return —— 10 次调用产生 **0 次 setTicks**,
+   断言是 `0 <= 12`,恒真。它从来没测过它 docstring 说的那件事,
+   **既不能当「测过了」,也不能当反对这次改动的证据**。
+   本次把它的 fixture 补齐,断言改成守卫生效后的行为。
+
+### 不声称的事
+
+- **省多少毫秒没测。** 分子是实测的(600 次 render 去掉 595 次冗余失效,
+  且这条路径上没有别的失效源),但单价未知,唯一的标定
+  `+3.88 ms`、区间 `[-2.04, +7.12]` **跨零**。正确说法是
+  「**没有被证实有收益**」,不是「变快了」。失败模式是退回改前的行为,
+  不是出错。
+- **和当天盘中报的热力图卡顿没有建立因果。** 卡顿期的主导信号是渲染率
+  从 120/min 塌到 34/min;90 秒 651 样本的 py-spy 里主线程占 77.1%,
+  最大一块 `_draw_heatmap_overlay` 含子树 18.9%,**没有单一凶手**,
+  轴守卫不在那张表的前列。这次改的不是那件事。
+
+### 事先写死的验收条件
+
+下一场探针跑完,`LiqHmWindow/PlotWidget#1` 这一行的 invalidating share
+**必须从 74.4% 掉到个位数**。掉不下去就说明 74.4% 另有主因,
+上面整段推理**成段回收**,不是打补丁。
+
+### 改动
+
+1. 新文件 `analysis/qt_axis.py`,`set_ticks_if_changed(axis, levels)`。
+   本体从 `TradeViewerQt._set_ticks_if_changed` 整段搬过来。单独成模块
+   是因为两个调用方不在同一层:`trade_viewer_qt` import `liq_hm_window`,
+   反过来不行,谁拥有它都会逼另一边向上 import。复制一份三行守卫
+   等于埋一个必然漂移的分叉。
+2. `trade_viewer_qt.py`:`_set_ticks_if_changed = staticmethod(...)`,
+   类属性这个名字保留,7 个调用点和既有测试一行没动。
+3. `liq_hm_window.py:~2489`:唯一那处 `setTicks` 改走守卫。
+4. `tests/analysis/test_liqhm_tick_guard.py` 新增(12 条)。
+5. `tests/analysis/test_xaxis_tick_guard.py` 补 2 条,见下。
+6. `tests/analysis/test_axis_cache.py` 的空测试补齐 fixture。
+
+### 补的两条测试,和它们堵的洞
+
+审查翻出一个**之前没人瞄过的变异活着**:把守卫从「比整个 levels 列表」
+改成「只比标签」,**44 条测试全绿**。它不是等价变异 ——
+`_set_xaxis_ticks` 往六个子图推的是
+`pos_only = [(i, "") for i, _ in ticks]`,**标签全是空串,信息只在位置上**。
+而在热力图窗口里两种比法行为恰好相同,所以这个洞只能从主图那侧堵:
+
+- `test_positions_moving_under_identical_labels_still_pushes` —— 直接形式。
+- `test_a_restep_that_moves_every_tick_pushes_all_seven` —— 端到端形式:
+  `step = max(1, n // 10)`,100 根 bar 的 tick 落在 0,10…90,
+  110 根落在 0,11…99,**十个 tick 一个都不在原位,而十个标签一字不差**。
+  只比标签的守卫会把七条轴全部跳过,主图的可见时间标签会钉在错的 bar 上。
+
+另外 `test_the_tick_count_stays_near_ten` 收回了一半说法:原 docstring 说它
+守着 step 公式,但 fixture 里 `n == max_cols == 120`,`max(n, max_cols)`
+的三种写法读出同一个数,**根本不可区分**(三个变异都活着)。
+补了 `n < max_cols` 和 `n > max_cols` 两条,期望值**全部手写**,
+不复用被测代码自己的表达式。
+
+变异 **9/9 全杀**(守卫 4 条、两个调用点各 1 条、step 公式 3 条)。
+
 ## v0.107.9 - option_ticks.db 的保留策略逐表写明,默认永不删 (2026-12-01)
 
 Convexity ladder(`TODO.md` 1230 行)动工前先补的一条机制。要防的失败是

@@ -36,6 +36,7 @@ windows' demands are added together before either is granted.
 """
 
 import os
+from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
@@ -89,6 +90,37 @@ def alone(monkeypatch):
 def _axes(win):
     pi = win._plot_widget.getPlotItem()
     return {s: pi.getAxis(s) for s in ("left", "bottom", "right", "top")}
+
+
+def _populated(qapp):
+    """A window _render will actually draw, built without touching disk.
+
+    The `win` fixture above is empty on purpose -- everything else in
+    this file asks about cache MODE, which needs no data. One test drives
+    _render, and on the empty window that test measured 0 out of 0 for
+    months. The grid and _col_ts are set by hand rather than by letting
+    the spinbox or set_live fetch them: moving either control kicks off a
+    prefill worker against the live db/order_book.db, which is a 7.6 GB
+    file a collector is writing to.
+    """
+    w = LiqHmWindow()
+    w.set_code("US.QQQ")
+    w._timer.stop()
+    w._render_timer.stop()
+    w._live = False
+    w._price_min, w._price_max = 100.0, 101.0
+    w._bin_size = 0.01
+    cols = w._max_cols_spin.value()
+    rows = w._bid_grid.shape[1]
+    w._bid_grid = np.zeros((cols, rows), dtype=w._bid_grid.dtype)
+    w._ask_grid = np.zeros((cols, rows), dtype=w._ask_grid.dtype)
+    w._col_ts = [datetime(2026, 12, 1, 9, 30, 0) + timedelta(seconds=i)
+                 for i in range(cols)]
+    w.resize(1500, 950)
+    w.show()
+    for _ in range(20):
+        qapp.processEvents()
+    return w
 
 
 class TestItIsSetOnTheRightAxesAndOnlyThose:
@@ -531,7 +563,7 @@ class TestTheCacheActuallyHits:
     """
 
     @staticmethod
-    def _count(win, qapp, side, frames, render):
+    def _count(win, qapp, side, frames, render, advance=0):
         ax = _axes(win)[side]
         assert ax.cacheMode() == CACHED
         calls = {"n": 0}
@@ -545,6 +577,9 @@ class TestTheCacheActuallyHits:
         pg.AxisItem.paint = counting
         try:
             for _ in range(frames):
+                if advance:
+                    win._col_ts = [t + timedelta(seconds=advance)
+                                   for t in win._col_ts]
                 if render:
                     win._render()
                 win._plot_widget.viewport().update()
@@ -556,24 +591,50 @@ class TestTheCacheActuallyHits:
     def test_the_price_axis_is_not_repainted_every_frame(self, win, qapp):
         assert self._count(win, qapp, "left", 20, render=False) <= 5
 
-    def test_the_time_axis_under_real_renders(self, win, qapp):
-        """Driving _render, which is what the window actually does.
+    def test_the_time_axis_under_real_renders(self, qapp):
+        """Driving _render on a window that has something to render.
 
-        The first version of this test checked only the price axis and ran
-        with the column timer stopped, so _render never fired. _render
-        calls setTicks on the time axis every pass, and pyqtgraph's
-        setTicks is `picture = None; update()` -- the time axis's cache is
-        therefore missed on essentially every render, which is the exact
-        failure this class exists to catch and which that version could
-        not see. It is recorded rather than fixed: dropping the redundant
-        setTicks calls was measured and made no difference beyond the
-        bench's own noise, and the price axis's hits are where the saving
-        is.
+        WHAT THIS MEASURED UNTIL v0.107.10: nothing. It took the module's
+        `win` fixture, whose _code is "", whose _col_ts is empty and
+        whose _bin_size is 0.0 -- so _render returns on its first line.
+        Ten calls produced zero setTicks and the assertion was `0 <= 12`,
+        which holds however the window behaves. Its docstring then
+        reported the time axis as a cache miss on essentially every
+        render and called that recorded-rather-than-fixed; neither half
+        was ever observed here, and the second half was cited in three
+        other places as this project's null result for removing that
+        push. It is not one.
+
+        The miss was real -- the complete probe log of 2026-12-01 has
+        this axis painting 27,269 times in a morning -- and v0.107.10
+        fixed it, so the window is built out here and the assertion
+        states the post-guard behaviour.
+
+        The bound is 3 and every one of them is accounted for, not
+        padded. Twenty frames, the columns advancing a second each,
+        History 720 over 720 columns so step is 72 and the ten ticks sit
+        at 0, 12, 24, 36, 48, 0, 12, 24, 36, 48 seconds past the minute:
+
+          frame  0   a push (cold axis) and a paint
+          frame  1   a paint with NO push -- the geometry settling after
+                     show(), not something _render did
+          frame 11   the two ticks at :48 cross 09:40 into 09:41
+                     together: one push, one paint
+
+        Unguarded the same twenty frames paint twenty times, so what
+        this separates is 3 from 20, not 3 from 4.
         """
-        n = self._count(win, qapp, "bottom", 10, render=True)
-        assert n <= 12, (
-            f"the time axis repainted {n} times in 10 renders -- more than "
-            f"one a frame means the cache is costing rather than saving")
+        w = _populated(qapp)
+        try:
+            n = self._count(w, qapp, "bottom", 20, render=True, advance=1)
+        finally:
+            from qt_window_teardown import destroy_window
+            destroy_window(w)
+        assert n <= 3, (
+            f"the time axis repainted {n} times in 20 renders that "
+            f"changed one label between them -- the guard in _render is "
+            f"gone or is being bypassed, and the cache is costing rather "
+            f"than saving")
 
 
 class TestTheMainChartIsActuallyWired:

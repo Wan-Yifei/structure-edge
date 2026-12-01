@@ -35,6 +35,8 @@ from PyQt6.QtWidgets import (
     QPushButton, QSpinBox, QToolBar, QVBoxLayout, QWidget,
 )
 import pyqtgraph as pg
+
+from analysis.qt_axis import set_ticks_if_changed
 # Must follow the pyqtgraph import and precede any scene construction:
 # patches a 0.14.0 bug where a garbage-collected InfiniteLine aborts the
 # process from inside a C++ virtual. See analysis/pg_patches.py.
@@ -2487,9 +2489,50 @@ class LiqHmWindow(QWidget):
         # replayed range can hold far more columns than the live buffer, so
         # take whichever is larger or a day's worth would print 150 labels.
         step = max(max(n, max_cols) // 10, 1)
-        self._plot_widget.getPlotItem().getAxis("bottom").setTicks(
-            [[(i, self._col_ts[i].strftime("%H:%M")) for i in range(0, n, step)]]
-        )
+        # Guarded, but NOT for the chart's reason, and the difference is
+        # the whole reason this needed measuring before it was written.
+        #
+        # The chart skips ~98% because its tick list barely moves:
+        # len(klines) sat at 2701/2702 for a whole session. Nothing like
+        # that is true here. _add_column pops index 0 once the buffer is
+        # full, so every column shifts the list and the DATETIME at a fixed
+        # index differs on every single render -- a guard that compared
+        # timestamps would never fire once.
+        #
+        # What repeats is the LABEL. These are strftime("%H:%M"), so a
+        # given tick only changes when its column crosses a minute, while
+        # _render_timer fires every _RENDER_COALESCE_MS = 100 ms whether a
+        # column arrived or not. Those two rates are independent, and that
+        # is the whole of it: pushes are set by label turnover, renders by
+        # the timer. Driven on a real window at the live settings (History
+        # 720, Col(s) 1), 600 renders:
+        #
+        #     unguarded   600 real setTicks / 600 renders   100.0%
+        #     guarded       5 real setTicks / 600 renders     0.8%
+        #
+        # Do NOT restate this per column -- an earlier version of this
+        # comment counted one render per column, got 91.9%, and claimed
+        # Col(s) did not move it. In that caliber Col(s)=12 and 60 give
+        # 0.0%; the number was an artifact of the denominator. The thing
+        # that really does not move is the absolute push count: 106 over
+        # the same span at 1, 5, 10 and 20 renders per column.
+        #
+        # The basis is the frame counts. v0.107.4 said this push had been
+        # benched off this window once and shown nothing beyond noise,
+        # citing test_axis_cache.py::test_the_time_axis_under_real_renders
+        # -- that test drove _render on an EMPTY window and measured 0
+        # out of 0, so there is no such null result. Retracted; the
+        # counts are what is left, and they are these:
+        # MOOMOO_AXIS_PROBE's complete 2026-12-01 morning log put
+        # this window at 36,678 frames, 27,271 of them invalidating an
+        # axis (74.4%), against the chart's 17,601 / 301 (1.7%) -- the
+        # chart's guard had already landed. Its per-axis table attributes
+        # 27,269 of those 27,271 to THIS axis alone. What that saves in
+        # milliseconds is still NOT measured; the redundancy is.
+        set_ticks_if_changed(
+            self._plot_widget.getPlotItem().getAxis("bottom"),
+            [[(i, self._col_ts[i].strftime("%H:%M"))
+              for i in range(0, n, step)]])
 
         if n <= 1:
             self._plot_widget.setXRange(0, max_cols + self._right_margin_cols(), padding=0)

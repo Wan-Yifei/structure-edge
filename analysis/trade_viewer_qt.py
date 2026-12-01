@@ -74,6 +74,7 @@ from PyQt6.QtWidgets import (
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
 from analysis import viewer_config as vcfg
+from analysis.qt_axis import set_ticks_if_changed
 from analysis.qt_axis_cache import cache_grid_axes
 from analysis import qt_axis_probe
 from analysis.qt_widgets import fit_all_spins
@@ -9753,49 +9754,12 @@ class TradeViewerQt(QMainWindow):
             pad = (hi - lo) * 0.1 or max(abs(hi), 1.0) * 0.1
             plot.setYRange(lo - pad, hi + pad, padding=0)
 
-    @staticmethod
-    def _set_ticks_if_changed(axis, levels: list) -> None:
-        """setTicks, but only when the axis does not already hold `levels`.
-
-        pyqtgraph's AxisItem.setTicks is unconditional (AxisItem.py:1066):
-        it assigns _tickLevels, drops the cached picture and calls
-        update(), so pushing an identical list still costs a full axis
-        repaint on the next frame.
-
-        Measured on 2026-11-30 (QQQ, 12:40-17:50): the chart re-rendered
-        26,431 times and invalidated an axis on 26,220 frames, and 99.3%
-        of the window's 101,212 axis paints landed on the four bottom
-        axes. len(klines) stayed at 2701/2702 throughout and step stayed
-        270, so over 98% of those pushes carried a list identical to the
-        one already on the axis. What the guard removes is therefore a
-        demonstrably redundant invalidation.
-
-        HOW MUCH THAT IS WORTH HERE IS NOT MEASURED. The same redundant
-        setTicks was removed from the heatmap window once and made no
-        difference beyond the bench's own noise -- see
-        tests/analysis/test_axis_cache.py, test_the_time_axis_under_real
-        _renders, which records that null result rather than the fix. The
-        difference that might matter is count, not kind: the heatmap has
-        one time axis, this window has four, and a grid-enabled axis's
-        boundingRect is unioned with its view's, so its picture replays
-        over the whole plot area. That is a reason to expect more here,
-        not evidence of it. Re-run the probe before claiming a saving.
-
-        Compared against the axis's own _tickLevels, NOT a shadow copy
-        kept on the window. A shadow copy goes stale the moment anything
-        else sets ticks, or whenever a subplot is toggled on after having
-        missed a push, and the failure mode of a stale copy here is the
-        bug _set_xaxis_ticks' docstring records: an axis quietly falling
-        back to pyqtgraph's automatic ticks and labelling raw bar
-        indices. Reading the real attribute cannot desync.
-
-        _tickLevels is private to pyqtgraph, so the getattr default is
-        the fallback: should it ever be renamed, this pushes every time,
-        which is exactly what the code did before this guard existed.
-        """
-        if getattr(axis, "_tickLevels", None) == levels:
-            return
-        axis.setTicks(levels)
+    # The body moved to analysis/qt_axis.py when the heatmap window needed
+    # the same guard: that window is imported BY this one, so neither file
+    # could own a helper the other calls. Kept under the old name because
+    # seven call sites below and tests/analysis/test_xaxis_tick_guard.py
+    # reach it through the class.
+    _set_ticks_if_changed = staticmethod(set_ticks_if_changed)
 
     def _set_xaxis_ticks(self, klines: pd.DataFrame) -> None:
         """Map integer bar indices to time_key strings on x-axis.
