@@ -9721,6 +9721,50 @@ class TradeViewerQt(QMainWindow):
             pad = (hi - lo) * 0.1 or max(abs(hi), 1.0) * 0.1
             plot.setYRange(lo - pad, hi + pad, padding=0)
 
+    @staticmethod
+    def _set_ticks_if_changed(axis, levels: list) -> None:
+        """setTicks, but only when the axis does not already hold `levels`.
+
+        pyqtgraph's AxisItem.setTicks is unconditional (AxisItem.py:1066):
+        it assigns _tickLevels, drops the cached picture and calls
+        update(), so pushing an identical list still costs a full axis
+        repaint on the next frame.
+
+        Measured on 2026-11-30 (QQQ, 12:40-17:50): the chart re-rendered
+        26,431 times and invalidated an axis on 26,220 frames, and 99.3%
+        of the window's 101,212 axis paints landed on the four bottom
+        axes. len(klines) stayed at 2701/2702 throughout and step stayed
+        270, so over 98% of those pushes carried a list identical to the
+        one already on the axis. What the guard removes is therefore a
+        demonstrably redundant invalidation.
+
+        HOW MUCH THAT IS WORTH HERE IS NOT MEASURED. The same redundant
+        setTicks was removed from the heatmap window once and made no
+        difference beyond the bench's own noise -- see
+        tests/analysis/test_axis_cache.py, test_the_time_axis_under_real
+        _renders, which records that null result rather than the fix. The
+        difference that might matter is count, not kind: the heatmap has
+        one time axis, this window has four, and a grid-enabled axis's
+        boundingRect is unioned with its view's, so its picture replays
+        over the whole plot area. That is a reason to expect more here,
+        not evidence of it. Re-run the probe before claiming a saving.
+
+        Compared against the axis's own _tickLevels, NOT a shadow copy
+        kept on the window. A shadow copy goes stale the moment anything
+        else sets ticks, or whenever a subplot is toggled on after having
+        missed a push, and the failure mode of a stale copy here is the
+        bug _set_xaxis_ticks' docstring records: an axis quietly falling
+        back to pyqtgraph's automatic ticks and labelling raw bar
+        indices. Reading the real attribute cannot desync.
+
+        _tickLevels is private to pyqtgraph, so the getattr default is
+        the fallback: should it ever be renamed, this pushes every time,
+        which is exactly what the code did before this guard existed.
+        """
+        if getattr(axis, "_tickLevels", None) == levels:
+            return
+        axis.setTicks(levels)
+
     def _set_xaxis_ticks(self, klines: pd.DataFrame) -> None:
         """Map integer bar indices to time_key strings on x-axis.
 
@@ -9744,26 +9788,27 @@ class TradeViewerQt(QMainWindow):
             (i, str(klines.iloc[i]["time_key"])[label_slice])
             for i in range(0, n, step)
         ]
-        self._plot_c.getAxis("bottom").setTicks([ticks])
+        set_ticks = self._set_ticks_if_changed
+        set_ticks(self._plot_c.getAxis("bottom"), [ticks])
         # Subplots: pass tick positions so grid lines align, but hide text.
         pos_only = [(i, "") for i, _ in ticks]
         if self._ind("vol"):
-            self._plot_v.getAxis("bottom").setTicks([pos_only])
+            set_ticks(self._plot_v.getAxis("bottom"), [pos_only])
         if self._ind("kd"):
-            self._plot_kd.getAxis("bottom").setTicks([pos_only])
+            set_ticks(self._plot_kd.getAxis("bottom"), [pos_only])
         if self._ind("cvd"):
-            self._plot_cvd.getAxis("bottom").setTicks([pos_only])
+            set_ticks(self._plot_cvd.getAxis("bottom"), [pos_only])
         if self._ind("adi"):
-            self._plot_adi.getAxis("bottom").setTicks([pos_only])
+            set_ticks(self._plot_adi.getAxis("bottom"), [pos_only])
         if self._ind("dcvd"):
-            self._plot_dcvd.getAxis("bottom").setTicks([pos_only])
+            set_ticks(self._plot_dcvd.getAxis("bottom"), [pos_only])
         # Its OWN guard. Nested under dcvd's, this row fell back to
         # pyqtgraph's automatic ticks -- raw bar indices where a time
         # belongs -- the moment DCVD was switched off, and DCVD is on by
         # default, so the default configuration hid it. Same shape as the
         # v0.44.0-v0.45.2 DCVD bug this function's docstring records.
         if self._ind("opt_flow"):
-            self._plot_oflow.getAxis("bottom").setTicks([pos_only])
+            set_ticks(self._plot_oflow.getAxis("bottom"), [pos_only])
 
     # ── Event filter (Enter key in toolbar QLineEdit) ─────────────────────────
 

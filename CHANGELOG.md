@@ -1,5 +1,63 @@
 # Changelog
 
+## v0.107.4 - X 轴刻度:内容没变就别重设 (2026-11-30)
+
+pyqtgraph 的 `AxisItem.setTicks` 是**无条件**的(`AxisItem.py:1066`):
+`_tickLevels = ticks; picture = None; update()`。推一份和轴上现有内容
+完全相同的列表,照样把缓存的绘制丢掉、照样排一次重绘。
+
+而 `_set_xaxis_ticks` 每次 `_render` 都对每根可见的 bottom 轴推一遍。
+
+### 11-30 那场探针量到的
+
+```
+Chart rendered            26,431 次
+chart 视图 invalidating   26,220 帧   (99.2%,一一对应)
+四根 bottom 轴的绘制      100,499 / 101,212 = 99.3%
+```
+
+同期 `len(klines)` 全程在 2701/2702 之间跳、`step` 恒为 270 ——
+**98% 以上的推送传的是同一份列表**。
+
+### 改动
+
+新增 `_set_ticks_if_changed(axis, levels)`,内容相同就不调 `setTicks`。
+
+比较的是**轴自己的 `_tickLevels`,不是窗口上存一份影子**。影子会在任何
+其他地方设过 ticks、或者某个子图中途被打开(错过了一次推送)之后脱节,
+而脱节的失效模式正是 `_set_xaxis_ticks` docstring 里记的那个
+v0.44.0–v0.45.2 DCVD bug:轴悄悄回落到 pyqtgraph 的自动刻度,
+在该显示时间的地方标原始 bar 序号。
+
+`_tickLevels` 是 pyqtgraph 的私有属性,用 `getattr(..., None)` 兜底 ——
+将来若被改名,行为退化成「每次都推」,也就是改之前的样子。
+
+### 省多少,**还没测**
+
+同样的冗余 `setTicks` 曾经从热力图窗口里拿掉过一次,
+**实测差异不超过 bench 自身噪声**(记在
+`tests/analysis/test_axis_cache.py::test_the_time_axis_under_real_renders`,
+当时是记录而不是修)。可能有差别的是数量不是性质:热力图只有一根时间轴,
+这个窗口有四根,而带网格的轴 boundingRect 会和视图并起来、
+整片图区重放一次 picture。**这是「有理由期待更多」,不是「已经测到」。**
+下一场探针跑完才能写收益。
+
+### 顺带更正
+
+探针收尾读数出来后我先报过「主图 92.5% 的失效帧说明轴缓存不划算」,
+并拿 `~27%` 当第二把尺子。两处都要收回:
+
+- 我把 **7.5% 的干净帧**去比 **87.9% 的失效帧阈值** —— 两个不同的量。
+  正确比法是 92.5% > 87.3%(按本场轴构成重算)。
+- `qt_axis_probe.py` docstring 里的 `~27.0%` **复现不出来**:
+  按它自己写的 0.93 ms / +3.88 ms 算是 19.3%。
+- loss 项 **+3.88 ms,区间 [−2.04, +7.12] 跨零**,全场净效应
+  **−82 秒 到 +51 秒**,符号未定。**不能说缓存在亏。**
+- 探针 docstring 「a crosshair move exposes a sliver」这条理由在本应用
+  **是错的**:实测 `mean exposed` **95.0%**,Qt 在交付 paintEvent 前把
+  update region 并成 bounding rect,十字线两条线一交叉就是整个视口。
+  模块拒绝给 verdict 仍然对,但理由该换成 loss 项本身跨零。
+
 ## v0.107.3 - Zero Gamma 不见了的时候,说清楚是哪一种 (2026-11-30)
 
 `zero_gamma()` 有三个 `None` 出口,返回的都是同一个裸 `None`;
