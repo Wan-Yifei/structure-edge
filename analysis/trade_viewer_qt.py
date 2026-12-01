@@ -8742,6 +8742,31 @@ class TradeViewerQt(QMainWindow):
                 bucket = merged.setdefault(price, {})
                 for k, v in counts.items():
                     bucket[k] = bucket.get(k, 0) + v
+        # The bars' own extent, so _draw_tick_profile can drop prints that
+        # traded nowhere near them. The single-candle path above has always
+        # passed the candle's high/low for this; this one passed nothing,
+        # and without bounds _fit_profile_y takes min/max over every merged
+        # price with no outlier protection at all.
+        #
+        # Measured 2026-11-30, QQQ, six 4h bars: 516,073 prints that day, of
+        # which 11 fell outside 640-668 -- odd lots and AVERAGE_PRICE
+        # reports of 6 to 60 shares, the lowest 612.82. Those 11 set the
+        # panel's Y range to roughly 608-670 and squashed the real
+        # distribution, which spans about 13 points, into a sliver.
+        #
+        # Bounding by price and not by ttype is deliberate: 367,323 of that
+        # day's in-range prints are ODD_LOT too, so the trade type says
+        # nothing about whether a print belongs here. Where it traded does.
+        # No clamp on i0: _rebuild_range_profile clamps it to [0, n-1] and
+        # _on_tick_size_toggle gates on i0 >= 0, and a negative one would
+        # not reach here anyway -- keys[idx] above is label-based and
+        # raises on it.
+        bars = self._klines.iloc[i0:min(i1 + 1, len(self._klines))]
+        y_lo = y_hi = None
+        if not bars.empty:
+            lo, hi = float(bars["low"].min()), float(bars["high"].max())
+            if np.isfinite(lo) and np.isfinite(hi):
+                y_lo, y_hi = lo, hi
         if not merged:
             pw = self._tick_profile_widget
             pw.clear()
@@ -8753,7 +8778,8 @@ class TradeViewerQt(QMainWindow):
             pw.addItem(lbl)
             pw.getPlotItem().setLabel("top", f"Range  {n} bars", **{"color": _GREY, "size": "7pt"})
             return
-        self._draw_tick_profile(merged, f"Range  {i1 - i0 + 1} bars")
+        self._draw_tick_profile(merged, f"Range  {i1 - i0 + 1} bars",
+                                y_lo=y_lo, y_hi=y_hi)
 
     # ── Tick profile Y range sync ─────────────────────────────────────────────
 
@@ -9006,17 +9032,23 @@ class TradeViewerQt(QMainWindow):
         self._show_range_tick_profile(i0, i1)
 
     def _on_main_range_changed(self, _vb, ranges) -> None:
-        """Sync tick profile Y axis with the main candle chart on every zoom/pan.
+        """Re-fit the cumulative subplots when the chart is panned or zoomed.
 
-        The cumulative subplots go with it. Their Y was fitted only at
-        load and on each new bar, so panning or zooming left the window
-        where it was while the curve walked out of it -- a CVD that
-        climbs 1.5M over a session leaves a 30K-tall window within
-        minutes, and the panel then looks empty or shows one vertical
-        stroke where the curve crosses it.
+        Their Y was fitted only at load and on each new bar, so panning
+        or zooming left the window where it was while the curve walked
+        out of it -- a CVD that climbs 1.5M over a session leaves a 30K-
+        tall window within minutes, and the panel then looks empty or
+        shows one vertical stroke where the curve crosses it.
+
+        THE TICK PROFILE IS NOT TOUCHED HERE. This slot used to copy the
+        chart's Y onto it on every range change. 7a868a1 (2026-10-24)
+        removed that copy from the two drawing paths -- a minute of ticks
+        spans cents against a chart stretched to dollars by an option
+        wall, and every bar collapses into one sliver -- but this
+        connection survived, so the panel's own fit held only until the
+        next pan. The two mechanisms then disagreed, and which one you
+        saw depended on which had run last.
         """
-        ylo, yhi = ranges[1]
-        self._tick_profile_widget.setYRange(ylo, yhi, padding=0)
         xlo, xhi = ranges[0]
         self._autorange_cumulative_subplots(xlo, xhi)
 
