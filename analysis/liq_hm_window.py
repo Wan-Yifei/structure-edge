@@ -455,6 +455,98 @@ class _WindowPrefillWorker(QThread):
         self.done.emit(out)
 
 
+class _HistoryWorker(QThread):
+    """Run the replay's range query off the GUI thread.
+
+    _load_history used to make this call inline, so the whole window was
+    dead for its duration -- no repaint, no pan, and no way back to Live.
+    What it costs is almost entirely the page cache: the 30m preset that
+    started this measured 78-139 s cold against 0.4 s warm. (Those two are
+    carried over from the session that found it and were NOT re-measured
+    here. A cold 6h was timed at 171 s on 2026-12-01, but at a bucket of 1,
+    which no preset sends -- see below -- so it is not a preset's cost
+    either. The long presets have no clean cold number at all: 1d came back
+    in 69 minutes and All in 98, both with another scan of the same file
+    running, which makes them an upper bound on a contended machine rather
+    than what the preset costs. Do not quote them as the preset's cost.)
+
+    Threading only pays if the blocking part lets go of the GIL. It does:
+    sqlite3 releases it around its own stepping, and the Python half that
+    follows -- json.loads per row, a median 120 dicts a snapshot over a
+    recent window on QQQ and ~172 reaching back over older ones -- holds it
+    only between interpreter switches.
+
+    Measured 2026-12-01 against this database, WARM, which is the hard case:
+    cold the sqlite read dominates and the GIL is released for all of it.
+    The metric is the gap between ticks of a 20 ms GUI-thread QTimer, since
+    what "froze" means is the longest stall and a mean rate hides it. An
+    idle arm is there because 20 ms on Windows is not free. Every preset,
+    with the bucket derived the way run() derives it:
+
+        preset  bucket   cols   query   idle MAX   threaded MAX   blocking
+        30m       1     1,808   0.25 s   21.5 ms      26.1 ms     0 ticks
+        6h        6     3,602   1.03 s   21.7 ms      40.4 ms     0 ticks
+        1d       22     3,878   3.06 s   21.4 ms      54.7 ms     0 ticks
+        All     142     2,139   9.05 s   21.7 ms      29.4 ms     0 ticks
+
+    No stall over 100 ms anywhere in the threaded column. "0 ticks" is not
+    shorthand: the blocking arm's single gap is the whole query, 8.8 s on
+    All, and that is the thing being removed.
+
+    What bounds the threaded column is not the warm/cold choice but
+    MAX_HIST_COLS: since bucket > span / 4000, no range at any Col(s) can
+    return 4000 columns. The widest preset is 1d, not All -- All coarsens
+    itself to a 142 s bucket and comes back with half as many columns -- so
+    1d is where that ceiling is actually tested. An earlier run of this
+    probe hardcoded bucket 1 and so measured 21,606 columns for "6h": that
+    configuration does score worse (93% with one ~200 ms stall), but no
+    preset can ask for it.
+
+    Every arm ran under QT_QPA_PLATFORM=offscreen, so this is the rate at
+    which queued work reached the GUI thread, not a repaint rate. The main
+    thread is close to idle during a replay anyway -- the column timer and
+    the feed are both stopped -- but the on-screen figure is untested.
+
+    A result that is no longer wanted is dropped by _retire_worker's
+    disconnect and nothing else -- see _on_history_ready for why there is no
+    generation counter beside it.
+    """
+    done = pyqtSignal(object)   # (snaps, bucket, error message | None)
+
+    def __init__(self, code: str, secs, col_secs: int) -> None:
+        super().__init__()
+        self._code     = code
+        self._secs     = secs       # None means "everything retained"
+        self._col_secs = col_secs   # Col(s), read on the GUI thread
+
+    def run(self) -> None:
+        # Imported here, not at module scope, so a test can monkeypatch the
+        # store: the name is looked up when run() executes rather than bound
+        # once at import.
+        from feeds.order_book_store import OrderBookStore
+        try:
+            with OrderBookStore(_DB_PATH, read_only=True) as store:
+                newest = store.latest_ts(self._code)
+                oldest = store.earliest_ts(self._code)
+                if newest is None or oldest is None:
+                    self.done.emit(([], 0,
+                                    "no stored snapshots for this code"))
+                    return
+                start = oldest if self._secs is None else max(
+                    oldest, newest - timedelta(seconds=self._secs))
+                span = max(1.0, (newest - start).total_seconds())
+                bucket = max(self._col_secs, int(span // MAX_HIST_COLS) + 1)
+                # bucketed_snapshots materialises its result, so this
+                # outlives the connection the `with` is about to close.
+                snaps = store.bucketed_snapshots(
+                    self._code, start - _RANGE_CLOCK_PAD,
+                    newest + _RANGE_CLOCK_PAD, bucket)
+        except Exception as exc:
+            self.done.emit(([], 0, f"history query failed: {exc}"))
+            return
+        self.done.emit((snaps, bucket, None))
+
+
 class _PushBridge(QObject):
     """Carries ORDER_BOOK pushes from the moomoo SDK thread to the GUI thread.
 
@@ -1007,6 +1099,10 @@ class LiqHmWindow(QWidget):
         # Background query workers (one at a time each)
         self._worker:      _SnapshotWorker | None      = None
         self._bulk_worker: _WindowPrefillWorker | None = None
+        self._hist_worker: _HistoryWorker | None       = None
+        # The range moved while a query was in flight: re-issue on delivery
+        # rather than run two scans of the same file at once.
+        self._hist_reload_pending: bool                = False
         # True after _reset_grid(); cleared after initial bulk pre-fill completes
         self._needs_init:  bool                        = False
         # Timestamp of the last snapshot pushed; used to skip duplicate polls
@@ -1702,6 +1798,16 @@ class LiqHmWindow(QWidget):
         if self._absorb_worker is not None:
             _retire_worker(self._absorb_worker)
             self._absorb_worker = None
+        # Same for a replay query. Its result belongs to whatever code and
+        # range were showing before the reset -- painting it would put one
+        # symbol's book on screen under another's name, and leave the window
+        # in replay mode with the feed stood down. The disconnect inside
+        # _retire_worker is the ONLY thing that stops it, including for a
+        # result already queued for delivery; see _on_history_ready.
+        if self._hist_worker is not None:
+            _retire_worker(self._hist_worker)
+            self._hist_worker = None
+        self._hist_reload_pending = False
         self._absorb_ticks   = []
         self._absorb_last_ts = None
         self._needs_init = True
@@ -3469,30 +3575,103 @@ class LiqHmWindow(QWidget):
         One column per time bucket, coarsened so the range fits MAX_HIST_COLS.
         Live updates stop while replaying: the columns are historical and a new
         one appended at the right edge would sit at the wrong time scale.
+
+        This half only ASKS. _HistoryWorker runs the query and
+        _on_history_ready paints what comes back. The query used to run
+        right here, which is why picking 30m on a cold cache froze the
+        window for a minute or more.
+
+        The feed is stood down at request time rather than on delivery
+        because it is already gone either way: every caller sets
+        _hist_secs before calling, and that is what _on_push and _on_tick
+        gate on. Stopping it here just makes it explicit.
         """
         if not self._code:
             return
         self._stop_push()
         self._timer.stop()
 
-        from feeds.order_book_store import OrderBookStore
-        try:
-            with OrderBookStore(_DB_PATH, read_only=True) as store:
-                newest = store.latest_ts(self._code)
-                oldest = store.earliest_ts(self._code)
-                if newest is None or oldest is None:
-                    self._set_hist_status("no stored snapshots for this code")
-                    return
-                start = oldest if secs is None else max(
-                    oldest, newest - timedelta(seconds=secs))
-                span = max(1.0, (newest - start).total_seconds())
-                bucket = max(self._col_secs_spin.value(),
-                             int(span // MAX_HIST_COLS) + 1)
-                snaps = store.bucketed_snapshots(
-                    self._code, start - _RANGE_CLOCK_PAD,
-                    newest + _RANGE_CLOCK_PAD, bucket)
-        except Exception as exc:
-            self._set_hist_status(f"history query failed: {exc}")
+        # Before the early return below, so switching range while a query
+        # is in flight says so: otherwise the label sits on the range the
+        # user has already moved off until the first one lands.
+        self._set_hist_status(f"loading {self._hist_combo.currentText()} ...")
+
+        if self._hist_worker is not None:
+            # One scan at a time WITHIN a replay. The longest preset covers
+            # everything the collector has kept, and three of those over
+            # the same file makes all three slower -- so record that the
+            # request moved and re-issue when this one lands.
+            #
+            # It does NOT hold across a trip through Live. _retire_worker
+            # disconnects but cannot stop sqlite, so "30m (cold) -> Live ->
+            # 1h" leaves the first scan running and starts a second: the
+            # slot is clear, the thread is not. Cancelling it properly means
+            # sqlite3.Connection.interrupt() from the retire path, which
+            # races the worker's own close ("bad things will likely happen",
+            # per SQLite's own docs) and needs a lock to do safely. Not done
+            # here; the window at least stays usable either way, which it
+            # did not before.
+            #
+            # No parameter is kept with the flag: every caller passes
+            # self._hist_secs (_on_hist_range_changed assigns it first, the
+            # two spinboxes hand it straight back), so what was asked for is
+            # always readable off the window.
+            self._hist_reload_pending = True
+            return
+
+        self._hist_reload_pending = False
+        self._hist_worker = _HistoryWorker(
+            self._code, secs, self._col_secs_spin.value())
+        self._hist_worker.done.connect(self._on_history_ready)
+        self._hist_worker.start()
+
+    def _on_history_ready(self, result: object) -> None:
+        """Paint the replay the worker fetched. Runs on the GUI thread.
+
+        Everything from here down used to sit inline in _load_history; the
+        reasons are unchanged, only re-indented under a callback.
+
+        THERE IS NO GENERATION COUNTER, and one was written here first. A
+        result whose request has been superseded -- the user went back to
+        Live, switched symbol, or closed the window mid-query -- is dropped
+        by _retire_worker's disconnect alone. Measured 2026-12-01, staging
+        the exact race (emit from the worker thread, disconnect on the GUI
+        thread before the loop runs, then run it): the slot fired 200/200
+        without the disconnect and 0/200 with it.
+
+        The invariant that makes a counter pointless is NOT "everything
+        that moves on also retires the worker" -- the three paths that
+        re-issue a range (the combo, Col(s), the bin count) retire nothing.
+        It is that every path does ONE of two things: retire the worker, or
+        set _hist_reload_pending, which is checked below and discards the
+        result just as thoroughly. A counter sits behind both. A mutation
+        run proved it: the check was deleted and every test still passed.
+        """
+        snaps, bucket, err = result
+
+        worker, self._hist_worker = self._hist_worker, None
+        if worker is not None:
+            # Not a bare `= None`: dropping the last reference to a QThread
+            # that has emitted but not yet exited aborts the process.
+            _retire_worker(worker)
+
+        if self._hist_reload_pending:
+            # The range or the bucket floor moved while this was in flight.
+            # Painting it would show a grid the user has already navigated
+            # away from, and cost a full repaint to do it.
+            self._load_history(self._hist_secs)
+            return
+
+        # No "did we leave replay mode" guard here, though one looks owed.
+        # Both assignments of _hist_secs = False -- set_code and the combo's
+        # Live branch -- call _reset_grid() straight after, which retires
+        # this worker, so a result from before the switch never arrives.
+        # A check would be unreachable, and it would also break a direct
+        # _load_history() call that never set _hist_secs at all, which is
+        # how test_liq_hm_snap_buffer.py drives the replay.
+
+        if err:
+            self._set_hist_status(err)
             return
 
         if not snaps:
@@ -3656,7 +3835,8 @@ class LiqHmWindow(QWidget):
         self._render_timer.stop()
         self._marker_timer.stop()
         self._stop_push()
-        for w in (self._worker, self._bulk_worker, self._absorb_worker):
+        for w in (self._worker, self._bulk_worker, self._absorb_worker,
+                  self._hist_worker):
             if w is not None:
                 _retire_worker(w)
         super().closeEvent(event)

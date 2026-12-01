@@ -1,5 +1,97 @@
 # Changelog
 
+## v0.107.7 - 热力图切历史区间不再冻住窗口 (2026-12-01)
+
+热力图的 History 下拉框切到任何非 Live 的区间,`_load_history` 都把那次
+sqlite 查询**同步跑在 Qt 主线程**上,整个窗口死掉 —— 不重绘、不能平移、
+也点不回 Live。查询搬进 `_HistoryWorker(QThread)`,查完之后的全部绘制
+原样搬到 `_on_history_ready` 回调。
+
+### 代价有多大
+
+几乎全在页缓存上。30m 冷查 78–139 秒、热查 0.4 秒 —— 这两个数是**上一轮
+会话测的,这次没重测**。
+
+长区间**没有干净的冷查数**:1d 跑了 69 分钟、All 跑了 98 分钟才回来,
+但两次都有另一条扫描在压同一个文件。**那是「有争用的机器上的上界」,
+不是预设的代价,别照着引用**(78–139 秒当初出问题就是这么出的)。
+
+### 线程化只有在阻塞那段放 GIL 时才有意义
+
+它放。sqlite3 在自己 step 的时候放开,后面 `_snapshots()` 那段纯 Python
+的 `json.loads` + 建 dict 只在解释器 switch interval 之间拿着。
+(QQQ 实测中位:近窗口 **120 个/快照**,往回走到更旧的数据是 **约 172**。)
+
+量的是 GUI 线程上 20 ms QTimer **两次 tick 之间的间隔** —— 「卡死」说的是
+最长那一次停顿,平均率会把它藏起来。加了 idle 对照臂,因为 Windows 上
+20 ms 定时器本身就跑不满:
+
+| 预设 | bucket | 列数 | 查询 | idle MAX | worker 线程 MAX | 主线程 |
+|------|--------|------|------|----------|-----------------|--------|
+| 30m  | 1      | 1,808 | 0.25 s | 21.5 ms | 26.1 ms | 0 tick |
+| 6h   | 6      | 3,602 | 1.03 s | 21.7 ms | 40.4 ms | 0 tick |
+| 1d   | 22     | 3,878 | 3.06 s | 21.4 ms | 54.7 ms | 0 tick |
+| All  | 142    | 2,139 | 9.05 s | 21.7 ms | 29.4 ms | 0 tick |
+
+worker 臂**四档都没有一次超过 100 ms 的停顿**。「0 tick」不是简写:
+主线程臂那**一个**空洞就是整条查询 —— All 上是 **8.8 秒**,这正是被拿掉的东西。
+
+真正封住 Python 那半段的不是冷热,是 **`MAX_HIST_COLS = 4000`**:因为
+`bucket > span / 4000`,任何区间、任何 Col(s),列数都严格小于 4000。
+**最宽的预设是 1d(3,878 列)而不是 All** —— All 自己粗化到 142 秒一桶、
+只回来一半的列 —— 所以这个上界是在 1d 上被真正撑到的。
+
+### 并发与过期结果
+
+- 查询在飞时**不禁用下拉框**。那是用户唯一的逃生口,而且现在窗口不卡了,
+  随时能点回 Live(走 `_reset_grid`,会退休 worker)。
+- 同一段 replay 内用 `_hist_reload_pending` 串行化,不会三条扫描一起压
+  同一个 7.6 GB 文件。
+- 过期结果由 `_retire_worker` 里的 disconnect 丢掉,没有别的机制。
+
+### 顺带更正(五条都是我自己写错的)
+
+1. **我先写了一个 generation 计数器,是死代码,已删。** 变异测试里「删掉
+   generation 检查」活了下来 —— 说明那两条「过期结果被丢掉」的测试证明的
+   是 disconnect,不是计数器。去测了真问题:worker 线程 emit → 主线程在跑
+   事件循环前 disconnect → 再跑循环,对照 **200/200 送达、disconnect 后
+   0/200**。每条推进路径要么退休 worker、要么置 `_hist_reload_pending`,
+   计数器永远触发不了。
+2. **第一版 GIL 探针测错了引擎** —— 拿 DuckDB 测的,而
+   `feeds/order_book_store.py` 是 sqlite3。
+3. **「6h 预设冷查 171 秒 / 21,606 列」口径错了。** 探针写死 `BUCKET = 1`,
+   而 worker 自己算的是 `max(col_secs, span // MAX_HIST_COLS + 1)`,6h 是
+   bucket=6、约 3,602 列。171 秒那次是比预设重 6 倍的压力配置,不能当成
+   「6h 预设的代价」引用。93.1% 和那一次约 200 ms 的停顿同属这个配置,
+   真实预设下都不出现(四档实测 rate 都在 99% 以上)。
+   探针现在从 `max(col_secs, span // MAX_HIST_COLS + 1)` 推导 bucket,不再写死。
+4. **「~290 dicts a snapshot」是错的**,QQQ 实测中位近窗口 120、更旧的约 172。
+5. **「列数最大的是 All」也是错的**,是 1d。
+
+### 已知未修(不是这次引入的)
+
+- **`One scan at a time` 跨 Live 往返不成立。** `_retire_worker` 只
+  disconnect,**停不了 sqlite**,所以「30m(冷)→ Live → 1h」会留着第一条
+  扫描再起第二条。要真取消得从退休路径调
+  `sqlite3.Connection.interrupt()`,但它和 worker 自己的 close 有竞态
+  (SQLite 官方文档原话是 "bad things will likely happen"),要加锁才安全。
+  这次没做;注释已改成说实话。
+- **`TODO.md:572` 那个 `latest_ts` bug 原样搬进了 worker**:取的是库里最新
+  一行,所以非交易时段任何区间回放都落到隔夜段。这次改动让这个坏行为**更
+  好用了**(窗口不再冻住),显示的东西还是错的。
+
+### 测试
+
+`tests/analysis/test_liq_hm_history_async.py`,22 个。
+`test_liq_hm_snap_buffer.py::test_a_replay` 改成等回调。
+
+变异 **14 个全部被抓**。其中 5 个是审出来补的:
+第一版的 `_Store.bucketed_snapshots` 只记 `(线程, bucket)`,把
+**code / start / end 整个扔掉**,于是「每个预设都查全部历史」「写死标的」
+「两边的 clock pad 都丢掉」「不停 live feed」四个变异全部活着走过去 ——
+和之前抓到过一次的「bucket 下限忽略 Col(s)」是同一个形状:没有一条测试在
+看 worker 到底问了什么。
+
 ## v0.107.6 - Range 足迹被 11 笔印子撑爆,以及一条没拆干净的同步 (2026-12-01)
 
 选区切到 Range 之后,逐笔足迹面板的 Y 轴跨 610–670,而选区里六根 4H

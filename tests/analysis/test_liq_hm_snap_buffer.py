@@ -82,6 +82,21 @@ def win(qapp):
     destroy_window(w)
 
 
+def _await_history(win, timeout_s=10.0):
+    """Spin the event loop until the replay query's result has been handled.
+
+    _load_history only starts a thread. Waiting on the thread alone is not
+    enough: the result arrives as a queued signal, so the loop has to run
+    for the callback that paints to execute at all.
+    """
+    import time
+    deadline = time.monotonic() + timeout_s
+    while win._hist_worker is not None and time.monotonic() < deadline:
+        QApplication.processEvents()
+    assert win._hist_worker is None, "the replay query never came back"
+    QApplication.processEvents()
+
+
 def _rows(mid=MID, scale=1.0):
     """A push payload, shaped like the feed's: no "ts" of its own.
 
@@ -471,6 +486,9 @@ class TestTheColumnsStayInStepWithTheGrid:
         import feeds.order_book_store as obs
         monkeypatch.setattr(obs, "OrderBookStore", _Store)
         win._load_history(600)
+        # The query runs in _HistoryWorker now, so the painting this asserts
+        # on happens in a callback rather than before _load_history returns.
+        _await_history(win)
 
         assert len(win._col_ts) == len(snaps), (
             f"the replay painted {len(win._col_ts)} columns, not {len(snaps)}")
