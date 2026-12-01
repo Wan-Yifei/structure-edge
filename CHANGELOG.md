@@ -1,5 +1,47 @@
 # Changelog
 
+## v0.107.8 - Opt Δ-Flow 悬停测试不再被落地的拉取抹掉 (2026-12-01)
+
+`test_opt_flow_view.py::TestTheOptionRowHasAHoverReadout` 长期有一条红的,
+而且**挂的那条会随运行顺序换人**:单跑它过,整文件跑挂 `Cumulative` 那条,
+和别的类配对跑挂 `covered bar` 那条。产品代码没问题,是测试自己的时序。
+
+### 谁抹掉了它
+
+`_hover` 原来的顺序是「塞 `_oflow_arr` → `show()` → `processEvents()` → 移鼠标」。
+
+勾 Cumulative 会走 `_on_indicator_toggle`,没有缓存帧时顺手发一次期权拉取。
+**那次拉取就在 `processEvents()` 里返回**并触发 `_render`,而 `_render` 先
+`_clear_opt_flow_items()` 把 `_oflow_arr` 清成 None、`_draw_opt_flow` 只从
+`_opt_flow_data` 回填 —— 测试手工塞的 400 个数没了。
+
+于是 `_on_mouse_move` 走 else 分支,label **保留上一次 hover 的文字**。
+两个 arm 都用 3000.0,文字一模一样,所以只有缺的 `Σ` 露了馅。
+
+用一个 pytest 插件把每次 `_render` 前后的 `_oflow_arr` 打出来坐实的,
+那条测试里三次重绘,第二次就是落地的拉取干的:
+
+```
+[test_the_cumulative_toggle...] _trigger_opt_flow_fetch  before = len 400
+[test_the_cumulative_toggle...] _render  before = len 400  <- _redraw:4863
+[test_the_cumulative_toggle...] _render  after  = None
+```
+
+### 改法
+
+手工塞的数组挪到**最后一步** —— `processEvents()` 之后、`_on_mouse_move`
+之前,中间不留事件循环。只动 `_hover` 这一个 helper,产品代码一行没碰。
+不能靠 fixture 里停 timer:这次的拉取是勾选框触发的,不是 timer。
+
+### 测试
+
+之前失败的五种跑法全过(整文件、单独这个类、四种两两配对)。
+
+变异 4/4 全杀 —— 怕的是「挪完之后它为新的错误理由变绿」,所以专门确认它还能抓:
+`tag` 写死空、读数块不跑、NaN 守卫永真、正号不加,四条都让这个类红。
+
+`tests/analysis` 全套 **2013 passed, 0 failed**,第一次全绿。
+
 ## v0.107.7 - 热力图切历史区间不再冻住窗口 (2026-12-01)
 
 热力图的 History 下拉框切到任何非 Live 的区间,`_load_history` 都把那次

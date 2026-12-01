@@ -275,7 +275,6 @@ class TestTheOptionRowHasAHoverReadout:
         viewer._ind_checks["opt_flow"].setChecked(True)
         if "opt_flow_cum" in viewer._ind_checks:
             viewer._ind_checks["opt_flow_cum"].setChecked(cum)
-        viewer._oflow_arr = np.asarray(arr, dtype=float)
         viewer.resize(1400, 1000)
         viewer.show()
         QApplication.processEvents()
@@ -283,6 +282,18 @@ class TestTheOptionRowHasAHoverReadout:
         if rect.width() < 10 or rect.height() < 10:
             viewer.hide()
             pytest.skip("offscreen layout gave the row no area")
+        # LAST, after the event loop has been let run -- not before show().
+        # Checking Cumulative fires _on_indicator_toggle, which triggers an
+        # option-flow fetch whenever there is no cached frame; that fetch
+        # lands inside processEvents() and repaints, and _render clears
+        # _oflow_arr while _draw_opt_flow refills it only from
+        # _opt_flow_data. A series planted before show() is therefore gone
+        # by the time the mouse moves, _on_mouse_move takes its else branch,
+        # and the label silently keeps the PREVIOUS hover's text -- which is
+        # the same string here, so only the missing sigma showed it. That
+        # made this class fail in a different test depending on what ran
+        # before it. Nothing runs between this line and the hover now.
+        viewer._oflow_arr = np.asarray(arr, dtype=float)
         viewer._on_mouse_move(rect.center())
         return viewer._oflow_label
 
