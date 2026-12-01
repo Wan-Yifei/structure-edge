@@ -30,6 +30,7 @@ does not.
 """
 
 import os
+import re
 import time
 
 import pytest
@@ -39,6 +40,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PyQt6.QtWidgets")
 
 import pyqtgraph as pg                                        # noqa: E402
+from PyQt6.QtCore import QRect                                # noqa: E402
 from PyQt6.QtGui import QImage, QPainter                      # noqa: E402
 from PyQt6.QtWidgets import QApplication                      # noqa: E402
 
@@ -536,6 +538,124 @@ class TestTheReport:
         _render(_plot(qapp))
         P.final_report()
         assert "[axis-probe] final" in capsys.readouterr().out
+
+
+class TestOneIntervalCanBeRecoveredFromTwoReadings:
+    """Every number in a reading is cumulative, so a segment of the
+    session is a subtraction. Two of them -- axes per invalidating frame
+    and mean exposed -- are printed as rounded averages over a growing
+    denominator, and differencing those reproduces the interval only to
+    whatever the rounding left. On the 2026-11-30 session that produced
+    20.48 axes per frame for one 300 s segment, which is not a number
+    the probe ever saw. The raw line exists so the subtraction is exact.
+    """
+
+    RAW = re.compile(r"raw: dirty_axes ([\d,]+)\s+area_sum ([\d.]+)\s+"
+                     r"area_n ([\d,]+)")
+
+    @classmethod
+    def _raw(cls, text: str) -> tuple[int, float, int]:
+        m = cls.RAW.search(text)
+        assert m, f"no raw line in:\n{text}"
+        return (int(m.group(1).replace(",", "")), float(m.group(2)),
+                int(m.group(3).replace(",", "")))
+
+    @staticmethod
+    def _tag() -> str:
+        """The view report() prints first, which is the one RAW matches.
+
+        report() walks sorted(_frames) while insertion order is whatever
+        Qt mapped first; with one view they agree and with two they do
+        not, which is a disagreement that would only ever show up as a
+        baffling failure.
+        """
+        return sorted(P._frames)[0]
+
+    @staticmethod
+    def _cached_plot(qapp):
+        """A plot whose axes are CACHED, unlike _plot()'s.
+
+        _dirty_axes only moves for an axis in DeviceCoordinateCache, so
+        on a plot that never called cache_grid_axes this counter is 0 in
+        every reading and an assertion on it compares 0 to 0.
+        """
+        from analysis.qt_axis_cache import cache_grid_axes
+
+        w = pg.PlotWidget()
+        w.resize(240, 180)
+        w.getPlotItem().showGrid(x=True, y=True)
+        w.plot([0, 1, 2, 3], [1, 3, 2, 4])
+        w.show()
+        qapp.processEvents()
+        assert cache_grid_axes([w.getPlotItem()], who="test")
+        P.reset()
+        return w
+
+    def test_the_raw_line_carries_the_counters_behind_the_averages(
+            self, probe, qapp):
+        w = self._cached_plot(qapp)
+        w.getPlotItem().setYRange(0, 77)
+        _render(w)                                   # whole viewport
+        w.viewport().repaint(QRect(0, 0, 120, 90))   # a quarter of it
+        tag = self._tag()
+
+        # The three counters must be able to DISAGREE with each other and
+        # with zero, or an assertion on them proves nothing. Both of
+        # these were silently false in the first version of this class:
+        # _plot() leaves dirty_axes at 0, and a full-viewport repaint
+        # makes every exposed fraction exactly 1.0, so area_sum and
+        # area_n are the same number.
+        assert P._dirty_axes[tag] > 0
+        assert P._area[tag][0] < P._area[tag][1]
+
+        dirty_axes, area_sum, area_n = self._raw(P.report())
+
+        assert dirty_axes == P._dirty_axes[tag]
+        assert area_n == P._area[tag][1]
+        assert area_sum == pytest.approx(P._area[tag][0], abs=0.005)
+
+    def test_differencing_two_readings_gives_the_interval_exactly(
+            self, probe, qapp):
+        w = self._cached_plot(qapp)
+        for y in (11, 22, 33):
+            w.getPlotItem().setYRange(0, y)
+            _render(w)
+        first = self._raw(P.report())
+        tag = self._tag()
+        before = (P._dirty_axes[tag], P._area[tag][0], P._area[tag][1])
+
+        for y in (44, 55):
+            w.getPlotItem().setYRange(0, y)
+            _render(w)
+        w.viewport().repaint(QRect(0, 0, 120, 90))
+        second = self._raw(P.report())
+
+        interval_axes = P._dirty_axes[tag] - before[0]
+        assert interval_axes > 0                     # the subtraction bites
+        assert second[0] - first[0] == interval_axes
+        assert second[2] - first[2] == 3             # two full, one partial
+        assert (second[1] - first[1]
+                == pytest.approx(P._area[tag][0] - before[1], abs=0.005))
+        assert second[1] - first[1] < second[2] - first[2]
+
+    def test_the_rounded_average_alone_would_not_have_done_it(self):
+        """Why the raw line is not redundant with what was already there.
+
+        Each reading prints the average to +-0.05, and the interval is
+        the difference of two such averages scaled by the ratio of the
+        cumulative denominator to the interval's own -- here 26,745/525,
+        or 51x. Two readings that both print "3.9 axes" therefore pin
+        the 525-frame interval only to [-1.14, 8.94] axes per frame: a
+        window wider than the quantity's whole possible range, and one
+        whose lower end is not even a number of axes. That is how a
+        segment of the 2026-11-30 session read 20.48. The printed
+        averages cannot be sharpened; the counters they come from can.
+        """
+        lo, hi, n0, n1 = 3.85, 3.95, 26_220, 26_745
+        widest = (hi * n1 - lo * n0) / (n1 - n0)
+        narrowest = (lo * n1 - hi * n0) / (n1 - n0)
+        assert (narrowest, widest) == pytest.approx((-1.14, 8.94), abs=0.01)
+        assert narrowest < 0.0           # not even physically possible
 
 
 class TestTheViewerActuallyCallsIt:

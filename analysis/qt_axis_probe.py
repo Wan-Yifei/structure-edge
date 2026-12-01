@@ -395,6 +395,16 @@ def report(final: bool = False, detail: bool | None = None) -> str:
             f"  {'':<{w}s} per invalidating frame {per_dirty:4.1f} axes; "
             f"mean exposed {a_sum / a_n:6.1%} of the viewport"
             if a_n else f"  {'':<{w}s} (no area samples)")
+        # The raw cumulative counters behind the two averages above.
+        # Both are printed rounded -- 3.9 axes, 95.0% -- and a reading is
+        # cumulative, so recovering one interval's value means
+        # differencing two rounded numbers against a large denominator.
+        # On this session's 300 s readings that produced 20.48 axes per
+        # frame out of nothing but the rounding. These three make the
+        # subtraction exact; nothing reads them at runtime.
+        lines.append(
+            f"  {'':<{w}s} raw: dirty_axes {_dirty_axes[view]:,d}  "
+            f"area_sum {a_sum:.2f}  area_n {a_n:,d}")
         if df:
             lines.append(
                 f"  {'':<{w}s} this interval: {df:,d} frames, {dd:,d} "
