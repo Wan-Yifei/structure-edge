@@ -148,7 +148,9 @@ _DEFAULT_DB = pathlib.Path(__file__).parent.parent / "db" / "option_ticks.db"
 # `option_window.quota` overrides per underlying.
 _CHAIN_QUOTA = 200
 _CONTRACTS_PER_CODE = 200
-_RETENTION_DAYS = 60
+# Retention moved into feeds/option_tick_store.py's _RETENTION, which
+# is per table. Keeping a copy here would have been a second source of
+# truth for the same policy.
 _CHECKPOINT_EVERY = 10       # watchdog ticks between WAL checkpoints
 # Telemetry every ~30 min at the default 15 s sweep: the subscription count,
 # the quota fields and the greeks-lag distribution are what a first live
@@ -2131,11 +2133,22 @@ def main(argv=None) -> int:
                      "failures, %d handler errors", t, g,
                      state.get("snap_fail", 0), state.get("handler_errors", 0))
             _log_reconcile(ctx, codes, store, None, args.code)
-            pt, pg = store.prune_before(_RETENTION_DAYS)
-            if pt or pg:
-                log.info("pruned %d ticks / %d greeks older than %d days "
-                         "(the FILE does not shrink -- SQLite reuses the pages)",
-                         pt, pg, _RETENTION_DAYS)
+            # Wrapped because this whole block is the `finally:` that
+            # started at the subscribe, and checkpoint/close/lock.close
+            # are the three lines after it. An exception here used to take
+            # all three with it: WAL left unmerged, the database left open
+            # and the lock file leaked -- and it would have replaced
+            # whatever exception sent us into the finally in the first
+            # place. Pruning is housekeeping; it is not worth any of that.
+            try:
+                pruned = store.prune()
+            except Exception:                                   # noqa: BLE001
+                log.exception("prune failed -- continuing to checkpoint")
+                pruned = {}
+            if any(pruned.values()):
+                log.info("pruned %s (the FILE does not shrink -- SQLite "
+                         "reuses the pages)",
+                         ", ".join(f"{n} {t}" for t, n in pruned.items() if n))
             store.checkpoint()
             store.close()
             try:

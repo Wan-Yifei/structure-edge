@@ -2,16 +2,22 @@
 
 WHY THIS EXISTS
 ---------------
-`OptionTickStore.prune_before` deletes by TIMESTAMP ONLY:
+`OptionTickStore.prune` deletes by TIMESTAMP ONLY. It walks
+`option_tick_store._RETENTION` and, for each table given a window, runs
 
-    DELETE FROM option_ticks  WHERE ts < ?
-    DELETE FROM option_greeks WHERE ts < ?
+    DELETE FROM <table> WHERE <age column> < ?
 
-There is no underlying in either statement, and any running collector calls
-it on shutdown with _RETENTION_DAYS = 60. So dropping a symbol from
+Today that is option_ticks and option_greeks, both at 60 days by `ts`;
+the other six tables are classified Retention(None) and never pruned.
+
+There is no underlying in any of those statements, and any running
+collector calls prune() on shutdown. So dropping a symbol from
 `option_window.codes` does NOT preserve what it already collected -- the
 collectors that are still running delete it on the symbol's behalf, sixty
 days later, with nothing said.
+
+Read the windows out of `_RETENTION` rather than from this paragraph: it
+is a map now, and a table added to it later will not announce itself here.
 
 That matters because option tape cannot be re-collected. get_rt_ticker
 returns at most 1000 prints per contract, so a session that was not
@@ -27,9 +33,10 @@ USAGE
     uv run scripts/archive_option_symbol.py --code US.SOXL --write
 
 WHAT TRAVELS
-    option_ticks, option_greeks   the tape and the greeks. THESE are what
-                                  prune_before deletes; everything else is
-                                  copied for completeness, not rescue.
+    option_ticks, option_greeks   the tape and the greeks. THESE are the
+                                  two tables prune() is given a window for;
+                                  everything else is copied for
+                                  completeness, not rescue.
     option_contracts              so a bare contract code stays readable
     option_candidates             scores and ranks at pick time
     option_band_volume            what each candidate really traded
@@ -268,7 +275,7 @@ def main() -> None:
         sys.exit(f"\n{bad} check(s) failed -- the SOURCE WAS NOT MODIFIED, so "
                  f"delete {out} and re-run once the filter is fixed")
     print("\nall checks pass. The source was NOT modified: these rows are "
-          "still in option_ticks.db and prune_before will remove the ticks "
+          "still in option_ticks.db and prune() will remove the ticks "
           "and greeks among them 60 days after they were written.")
 
 

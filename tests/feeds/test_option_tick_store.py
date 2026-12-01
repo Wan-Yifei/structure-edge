@@ -120,12 +120,19 @@ class TestHousekeeping:
         assert len(store.contracts_for("US.SOXL")) == 1
 
     def test_prune_drops_old_rows_from_both_tables(self, store):
+        """prune() replaced prune_before(days): the window is per table now
+        and lives in _RETENTION, so there is no number to pass. Both
+        tables still carry one, so this reads the same as it did.
+
+        Which tables may be pruned at all, and what happens to one that is
+        not classified, are in tests/feeds/test_option_retention.py.
+        """
         store.insert_ticks([_tick(1, 1, ts="2020-01-01 10:00:00")])
         store.insert_greeks([{"code": "X", "ts": "2020-01-01 10:00:00",
                               "delta": 0.5, "gamma": 0.1, "iv": 50.0,
                               "oi": 1, "spot": 10.0, "upd": "u"}])
         store.insert_ticks([_tick(2, 1)])     # 2026, stays
-        t, g = store.prune_before(30)
-        assert (t, g) == (1, 1), (t, g)
+        pruned = store.prune()
+        assert pruned == {"option_ticks": 1, "option_greeks": 1}, pruned
         assert store._con.execute(
             "SELECT COUNT(*) FROM option_ticks").fetchone()[0] == 1

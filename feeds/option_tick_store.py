@@ -31,6 +31,7 @@ Hence option_greeks, and hence `spot` and `upd` on every row:
 from __future__ import annotations
 
 import pathlib
+import dataclasses
 import functools
 import logging
 import sqlite3
@@ -46,6 +47,66 @@ _DEFAULT_DB = pathlib.Path(__file__).parent.parent / "db" / "option_ticks.db"
 #: option_contracts row. Named rather than "", which every caller then has
 #: to remember is not a symbol.
 ORPHAN_KEY = "<no contract row>"
+
+
+@dataclasses.dataclass(frozen=True)
+class Retention:
+    """What may be deleted from one table, and by which column.
+
+    `days is None` means never -- the table is kept in full. That is also
+    what happens to a table that is not in `_RETENTION` at all, and the
+    asymmetry is deliberate: an unclassified table GROWS, which is visible
+    in the file size and recoverable at any time, rather than quietly
+    losing rows, which is neither. Every default here errs toward growing.
+
+    `column` is not decoration. option_ticks carries THREE timestamps --
+    `ts` (the exchange's), `recv_ts` (when this process saw the print) and
+    `feed_ts` (what the feed stamped it with) -- and six of the eight
+    tables carry none of them, using `session`, `recorded`, `checked_at`
+    or `first_seen` instead. Pruning by the wrong column deletes the wrong
+    rows while every row count still looks plausible, so the column a
+    table ages by is part of its policy, not an implementation detail.
+
+    Deliberately a class and not a bare `int | None`: the ladder tables
+    coming next do not age by days at all. ladder_flow is to be pruned by
+    SESSION COUNT and only for sessions that have a passing
+    ladder_rollup_check row (TODO.md, "Convexity ladder"), so it will need
+    fields this class does not have yet. Adding them to a dataclass leaves
+    the table-enumeration test standing; widening an `int | None` would
+    not have.
+    """
+
+    days: int | None
+    column: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.days is None) != (self.column is None):
+            raise ValueError(
+                "days and column go together: days=None means the table is "
+                f"never pruned and needs no age column, got {self!r}")
+        if self.days is not None and self.days <= 0:
+            raise ValueError(f"a retention window must be positive, got {self!r}")
+
+
+#: Per-table retention. EVERY table _SETUP_SQL creates must appear here --
+#: tests/feeds/test_option_retention.py enumerates sqlite_master and fails
+#: on anything missing, so a new table cannot be added without someone
+#: deciding what happens to its rows.
+#:
+#: These two numbers are the ones that were already in force (the previous
+#: prune_before was called with _RETENTION_DAYS = 60 for both tables).
+#: Changing them is a policy decision, not part of making the policy
+#: explicit, so nothing here changes what gets deleted today.
+_RETENTION: dict[str, Retention] = {
+    "option_ticks":              Retention(60, "ts"),
+    "option_greeks":             Retention(60, "ts"),
+    "option_contracts":          Retention(None),
+    "option_coverage":           Retention(None),
+    "option_subscriptions":      Retention(None),
+    "option_candidates":         Retention(None),
+    "option_band_volume":        Retention(None),
+    "option_subscription_check": Retention(None),
+}
 
 _SETUP_SQL = """
 PRAGMA journal_mode=WAL;
@@ -363,6 +424,49 @@ class OptionTickStore:
             # are three, and the one that matters most (--reconcile-only)
             # is the one most likely to be forgotten.
             self._ensure_columns()
+            self._warn_unclassified_tables()
+
+    def _warn_unclassified_tables(self) -> None:
+        """Say so when the FILE and `_RETENTION` have drifted apart.
+
+        tests/feeds/test_option_retention.py pins the schema against the
+        map, which catches a table added to `_SETUP_SQL` with no policy.
+        It cannot catch a table that is in the file without being in the
+        schema -- one created by hand during an investigation, by a branch
+        that was never merged, or left behind by a migration that died
+        between its CREATE and its RENAME. That drift happens again every
+        time somebody does it, so the check belongs in the running process
+        and not in a script anybody runs once.
+
+        A warning, not an error, because the consequence is mild and
+        matches it: `prune` iterates the map, so a table it does not know
+        is never visited and simply grows. Raising here would turn a table
+        that is merely getting large into a collector that will not start.
+
+        Writable opens only. The drift matters because of pruning, and
+        only a writer prunes; the viewer and the archive script open this
+        file read-only several times a session and have nothing to do with
+        the answer.
+        """
+        try:
+            in_file = {r[0] for r in self._con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'")}
+        except sqlite3.Error:           # pragma: no cover - open just succeeded
+            return
+        unclassified = sorted(in_file - set(_RETENTION))
+        if unclassified:
+            log.warning(
+                "%s: %d table(s) have no retention policy and will never be "
+                "pruned: %s. Add them to _RETENTION in %s, or drop them.",
+                self._path.name, len(unclassified), ", ".join(unclassified),
+                pathlib.Path(__file__).name)
+        missing = sorted(set(_RETENTION) - in_file)
+        if missing:
+            log.warning(
+                "%s: _RETENTION names %d table(s) that are not in this "
+                "database: %s. prune() will fail on them.",
+                self._path.name, len(missing), ", ".join(missing))
 
     # ── write ──────────────────────────────────────────────────────────────
 
@@ -925,19 +1029,51 @@ class OptionTickStore:
     # ── housekeeping ───────────────────────────────────────────────────────
 
     @_locked
-    def prune_before(self, days: int) -> tuple[int, int]:
-        """Drop ticks and greeks older than *days*. Returns (ticks, greeks).
+    def prune(self, retention: dict[str, Retention] | None = None,
+              now: datetime | None = None) -> dict[str, int]:
+        """Delete what `_RETENTION` says may be deleted. Returns {table: rows}.
 
-        Contracts are left alone: the table is tiny and a row explains codes
-        that still appear in older rows elsewhere.
+        Only tables that appear in the map are visited at all, so a table
+        nobody classified is not merely spared -- it is unreachable from
+        here, and no spelling of the loop can delete it by accident. That
+        is the property tests/feeds/test_option_retention.py pins; the
+        previous version named its two tables inline, which gave the same
+        outcome by coincidence rather than by construction.
+
+        Replaces prune_before(days). The window is per table now, so a
+        single caller-supplied number could not express it, and leaving the
+        parameter would have meant two sources of truth for the same
+        policy -- the collector's _RETENTION_DAYS and this map.
+
+        Both parameters exist so the tests can have teeth, and are not
+        meant for production callers:
+
+        `retention` lets a test run this loop over a map of its own. The
+        real map has one distinct window (60 for both pruned tables), so a
+        bug that applied one table's window to another would be
+        byte-for-byte identical to correct behaviour and no test over the
+        production values could see it.
+
+        `now` lets a test put a row exactly on the cutoff. Deriving it from
+        datetime.now() inside the loop puts the boundary microseconds away
+        from anything a test can construct, which makes `<` versus `<=`
+        unfalsifiable rather than merely untested.
         """
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat(sep=" ")
-        t = self._con.execute(
-            "DELETE FROM option_ticks WHERE ts < ?", (cutoff,)).rowcount
-        g = self._con.execute(
-            "DELETE FROM option_greeks WHERE ts < ?", (cutoff,)).rowcount
+        rules = _RETENTION if retention is None else retention
+        stamp = datetime.now() if now is None else now
+        deleted: dict[str, int] = {}
+        for table, rule in rules.items():
+            if rule.days is None:
+                continue
+            cutoff = (stamp - timedelta(days=rule.days)).isoformat(sep=" ")
+            # Table and column come from a module constant, never from a
+            # caller's data, so the f-string cannot carry anything but what
+            # is written above; the cutoff itself is bound.
+            deleted[table] = self._con.execute(
+                f"DELETE FROM {table} WHERE {rule.column} < ?",
+                (cutoff,)).rowcount
         self._con.commit()
-        return t, g
+        return deleted
 
     @_locked
     def checkpoint(self) -> None:

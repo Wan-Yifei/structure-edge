@@ -1,5 +1,99 @@
 # Changelog
 
+## v0.107.9 - option_ticks.db 的保留策略逐表写明,默认永不删 (2026-12-01)
+
+Convexity ladder(`TODO.md` 1230 行)动工前先补的一条机制。要防的失败是
+**将来有人往 `_SETUP_SQL` 加一张表(`ladder_flow` 就是下一张),忘了决定它的
+行留多久**。今天这件事结局是好的,但**是巧合**:旧的 `prune_before` 把
+`option_ticks` / `option_greeks` 两个表名写死在 SQL 里,够不到第三张表。
+
+### 默认往哪边错
+
+**没分类的表 = 一直长大**,不是「跟着一起删」。前者在文件大小上看得见、
+随时可补救;后者已经把行丢了,而**期权 tape 不可重采**(`get_rt_ticker`
+每合约最多回 1000 笔,没录到的那一场就是没了)。
+
+`prune()` 只遍历 `_RETENTION` 这张映射,**不遍历 `sqlite_master`** ——
+所以没登记的表不是「被放过」,是从这个循环里**根本够不到**,
+没有哪种写法能误删它。
+
+### `Retention` 是个 dataclass,不是 `int | None`
+
+```python
+@dataclasses.dataclass(frozen=True)
+class Retention:
+    days: int | None        # None = 永不删
+    column: str | None      # 按哪一列判龄
+```
+
+两个理由:
+
+1. **`column` 不是装饰。**`option_ticks` 带**三个**时间戳(`ts` / `recv_ts` /
+   `feed_ts`),而八张表里有六张一个都没有,用的是 `session` / `recorded` /
+   `checked_at` / `first_seen`。按错的列剪,删掉的是错的行,而所有行数看起来
+   都还合理。
+2. **ladder_flow 根本不按天剪。**TODO 要的是「按**场**算、且只剪有 PASS 记录的
+   session」。`int | None` 里唯一写得出来的是 `"ladder_flow": 14` —— 测试全绿、
+   策略完全不是一回事。往 dataclass 上加字段不会掀翻枚举测试,把
+   `int | None` 加宽会。
+
+### 行为一个字没改
+
+`option_ticks` / `option_greeks` 都是 60 天按 `ts`,和改之前
+(`prune_before(_RETENTION_DAYS)`,`_RETENTION_DAYS = 60`)完全一致;
+另外六张表本来就没被删过,写成 `Retention(None)` 也是原样。
+**60 → 14 是策略决定,不是「把策略显式化」的一部分**,没有搭车。
+
+`TestNothingDeletedTodayChanged` 把这句话变成可检验的:拿本地写的 60 天 cutoff
+对照,不是拿被测代码自己算的期望值。
+
+### 顺手修掉的一个真 bug
+
+`prune` 的调用点在 `option_tick_collector.py` 的 **`finally:` 块里**,
+后面紧跟着 `checkpoint()` / `store.close()` / `lock.close()`,**中间没有 try**。
+那里抛异常的后果不是「表长大」,是 **WAL 不合并、库不关、锁文件泄漏**,
+而且会**把送它进 finally 的那个原始异常顶掉**。现在包了 try。
+
+### 测试(26 条)
+
+`tests/feeds/test_option_retention.py`。关键的一条是
+`TestAnUnregisteredTableIsLeftAlone` —— 它是**唯一真正碰到「没登记的表」**的测试。
+另外几条全都只在 `_RETENTION` 的八个键上跑,没有一条能发现「循环改成遍历
+`sqlite_master` 并 `.get(t, 60)`」这种把默认翻过来的写法。
+
+`TestTheWindowIsPerTable` **对测试自己注入的映射跑,不对生产值跑**。
+生产里只有一个非 None 的窗口(两张表都是 60),所以「把 A 表的窗口用在 B 表上」
+这个 bug 和正确实现**逐字节相同**,拿真实值怎么断言都看不见。
+为此 `prune()` 多了两个只给测试用的参数:`retention`(注入映射)和
+`now`(把一行精确放在 cutoff 上,否则 `<` 和 `<=` 不可证伪)。
+
+`TestTheArchiveScriptKnowsTheSameTables` 断言
+`set(_BY_CODE) | set(_BY_UNDERLYING)` 等于全部表。今天就是绿的,成本一行,
+但它抓的后果**比 prune 漏登记严重一个量级**:一张表登记成可剪、却没进归档脚本
+= 先剪后无备份 = 真正的静默丢数据。
+
+`TestGreeksOutliveTheTicksTheySign` 把 TODO 那句「greeks 必须比 ticks 活得久」
+从待决项变成被守住的空位:今天 60/60 直接绿,有人把 greeks 调到 14 立刻红。
+
+**变异 9/9 全杀**,包括把默认翻成「遍历 sqlite_master 并 `.get(t, 60)`」、
+一表的窗口套到另一表、按错列、`<` 改 `<=`、以及**丢掉 `commit()`**
+—— 最后这条原本抓不住,因为每条测试都从做 DELETE 的那同一个连接读回去,
+未提交的改动在那里是可见的;补了一条关掉再开的测试才抓住。
+
+变异表里原本有一条 M6「删掉 `NOT LIKE 'sqlite_%'`」**已删除**:新建库里
+一张 `sqlite_%` 表都没有(没 AUTOINCREMENT、没跑过 ANALYZE),
+那个变异体和原实现返回同一个集合,**不是难抓,是不存在差异可抓**。
+
+### 还没做的
+
+- **ticks 的 60 天要不要降到 14** —— 纯策略,会真删掉 46 天**无法重采**的
+  期权 tape,归档脚本是唯一退路。待定。
+- **prune 没有标的维度**,对「剪掉了一个已停采、但还没归档的标的」零判别力。
+  `scripts/archive_option_symbol.py` 存在就是为了这个洞,本次没动它。
+- **线上库的漂移**(有人手工建表、迁移留下的中间表)这条测试覆盖不到 ——
+  它量的是 `_SETUP_SQL` 建出来的表集合。兜底靠的是「没登记的表够不到」这条性质
+  本身,不是靠扫线上库。
+
 ## v0.107.8 - Opt Δ-Flow 悬停测试不再被落地的拉取抹掉 (2026-12-01)
 
 `test_opt_flow_view.py::TestTheOptionRowHasAHoverReadout` 长期有一条红的,
