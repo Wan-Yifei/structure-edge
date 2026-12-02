@@ -497,3 +497,180 @@ class TestThereIsNoLeftReplayModeGuard:
             # That disconnect is the whole defence: Qt drops a metacall that
             # was queued before it, measured 200/200 vs 0/200.
             worker.done.disconnect()
+
+
+class TestTheWaitCountsUp:
+    """A static "loading" line cannot answer the question that gets asked.
+
+    test_the_wait_is_visible_while_it_runs, above, pins that SOMETHING is on
+    screen. That was already true on 2026-12-01 when a 1d replay got reported
+    as a hung window: the legend said "loading 1d ...", the query was eight
+    minutes into a scan that _HistoryWorker's own docstring puts at 69
+    minutes on a contended machine, and nothing distinguished that sentence
+    from the one a frozen window would be showing. py-spy had to be used to
+    tell them apart.
+
+    What distinguishes them is a number that MOVES, and it has to move on the
+    GUI thread, because the GUI thread is the one whose health is in doubt.
+    So these tests are about the clock advancing and the banner being on the
+    chart -- not about the word "loading" being present, which the test above
+    already covers and which was never the thing that was missing.
+    """
+
+    def test_the_clock_is_on_screen_before_the_first_second_passes(
+            self, win, store):
+        """0:00 immediately, not after the timer's first 1000 ms.
+
+        The failure this rules out is subtle and would read as working: a
+        tick started with .start(1000) and nothing else leaves the old text
+        up for a second. On a query that returns in under a second -- every
+        warm preset -- that is the ONLY state the user ever sees.
+        """
+        store.gate = threading.Event()
+        _request(win)
+
+        assert "0:00" in win._legend_lbl.text(), win._legend_lbl.text()
+        store.gate.set()
+        _await_idle(win)
+
+    def test_the_clock_advances(self, win, store):
+        store.gate = threading.Event()
+        _request(win)
+        first = win._legend_lbl.text()
+
+        # Reach into the start time rather than sleep: the assertion is
+        # about the arithmetic turning elapsed seconds into a clock, and a
+        # test that waits 65 s to see 1:05 is a test nobody runs.
+        win._hist_started -= 65
+        win._on_hist_tick()
+
+        assert "0:00" in first
+        assert "1:05" in win._legend_lbl.text(), win._legend_lbl.text()
+        store.gate.set()
+        _await_idle(win)
+
+    def test_a_short_wait_is_not_explained(self, win, store):
+        store.gate = threading.Event()
+        _request(win)
+
+        assert "cold cache" not in win._legend_lbl.text()
+        store.gate.set()
+        _await_idle(win)
+
+    def test_a_long_wait_says_why_and_what_giving_up_buys(self, win, store):
+        """Both halves of the hint, because both were paid for.
+
+        "cold cache" says the wait is disk rather than a hang. The second
+        half says what changing range does: _retire_worker disconnects the
+        result but cannot stop sqlite, so abandoning a 1d does not hand the
+        disk back to the 30m that replaces it -- which is the thing a user
+        would otherwise reasonably assume.
+        """
+        from analysis.liq_hm_window import _HIST_SLOW_HINT_SECS
+
+        store.gate = threading.Event()
+        _request(win)
+        win._hist_started -= _HIST_SLOW_HINT_SECS + 1
+        win._on_hist_tick()
+
+        text = win._legend_lbl.text()
+        assert "cold cache" in text, text
+        assert "cannot stop the scan" in text, text
+        store.gate.set()
+        _await_idle(win)
+
+    def test_the_banner_is_on_the_chart_not_only_in_the_legend_bar(
+            self, win, store):
+        """During a load the chart still shows the PREVIOUS grid, so the one
+        surface being looked at is the one that otherwise says nothing."""
+        store.gate = threading.Event()
+        _request(win)
+
+        assert win._hist_overlay.isVisible()
+        assert "0:00" in win._hist_overlay.textItem.toPlainText()
+        store.gate.set()
+        _await_idle(win)
+
+    def test_the_banner_follows_a_view_that_moves(self, win, store):
+        """It is re-centred every tick, not placed once.
+
+        The query runs off the GUI thread precisely so the view can be
+        panned and zoomed while it runs; a banner pinned to the old centre
+        leaves the screen exactly when it is being watched.
+        """
+        store.gate = threading.Event()
+        _request(win)
+        before = win._hist_overlay.pos()
+
+        win._plot_widget.getPlotItem().getViewBox().setRange(
+            xRange=(10_000, 20_000), yRange=(500, 600), padding=0)
+        win._on_hist_tick()
+        after = win._hist_overlay.pos()
+
+        assert (after.x(), after.y()) != (before.x(), before.y())
+        assert 10_000 <= after.x() <= 20_000
+        assert 500 <= after.y() <= 600
+        store.gate.set()
+        _await_idle(win)
+
+    def test_the_result_stops_the_clock_and_clears_the_banner(
+            self, win, store):
+        store.gate = threading.Event()
+        _request(win)
+        assert win._hist_tick.isActive() and win._hist_overlay.isVisible()
+
+        store.gate.set()
+        _await_idle(win)
+
+        assert not win._hist_tick.isActive()
+        assert not win._hist_overlay.isVisible()
+        assert win._hist_started is None
+
+    def test_an_error_stops_it_too(self, win, store):
+        """Otherwise the banner outlives the query and counts for ever."""
+        store.raise_with = RuntimeError("database is locked")
+        _request(win)
+        _await_idle(win)
+
+        assert not win._hist_tick.isActive()
+        assert not win._hist_overlay.isVisible()
+
+    def test_going_back_to_live_clears_it(self, win, store):
+        """_reset_grid is the path a user takes to abandon a long replay."""
+        store.gate = threading.Event()
+        _request(win)
+        assert win._hist_tick.isActive()
+
+        win._reset_grid()
+
+        assert not win._hist_tick.isActive()
+        assert not win._hist_overlay.isVisible()
+        store.gate.set()
+
+    def test_the_tick_does_not_print_once_a_second(self, win, store, capsys):
+        """One console line per request, not one per second.
+
+        A 69-minute query at one line a second is 4,140 lines burying
+        everything the collector and the feed print beside it -- and those
+        prints are how the rest of this system gets debugged.
+        """
+        store.gate = threading.Event()
+        _request(win)
+        capsys.readouterr()          # drop the one line the request logs
+
+        for _ in range(5):
+            win._on_hist_tick()
+
+        assert "loading" not in capsys.readouterr().out
+        store.gate.set()
+        _await_idle(win)
+
+    def test_the_request_itself_still_logs_one_line(self, win, store, capsys):
+        """The control for the test above: it would pass just as well if the
+        status line had stopped printing altogether."""
+        store.gate = threading.Event()
+        _request(win)
+
+        assert "loading" in capsys.readouterr().out
+        store.gate.set()
+        _await_idle(win)

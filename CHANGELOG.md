@@ -1,5 +1,70 @@
 # Changelog
 
+## v0.108.0 - 热力图回放的加载提示会跳秒 (2026-12-02)
+
+提示本来就有,`_load_history` 一直在写 `loading 1d ...`。问题是**它不动**。
+
+12-01 深夜一次 1d 回放被当成窗口死了,最后是拿 py-spy 才分出来的:
+
+```
+Thread 21448 (idle): "MainThread"        ← Qt 事件循环,窗口是活的
+Thread 28116 (idle)
+    _snapshots          (feeds/order_book_store.py)
+    bucketed_snapshots
+    run                 (analysis/liq_hm_window.py)     ← _HistoryWorker
+```
+
+`idle` 是 py-spy 说「不持 GIL」,不是「没在干活」——它在 C 层的
+`sqlite3_step` 里。10 秒 901 次读、3.5 MB(≈90 IOPS、350 KB/s),
+就是机械盘随机读的速度。
+
+`_HistoryWorker` 的 docstring 里早就写着 **1d 冷启动回来用了 69 分钟**。
+对这种长度的查询,一行不动的静态文字和一个死掉的窗口长得一模一样。
+而且它写进的是 `_legend_lbl` —— **8pt、还跟颜色图例共用一个标签**,
+所以它「在」但没人看见。
+
+### 改了什么
+
+- **`_hist_tick`,1 秒一跳的 QTimer**,显示 `loading 1d ... 3:47`。
+  关键不在好看:**这个 timer 跑在 GUI 线程上,所以数字在动本身就是
+  「GUI 线程没被堵」的证据** —— 这正是当时想知道的事,静态文字答不了。
+- **图上一块居中的横幅**(`pg.TextItem`,`ignoreBounds`)。加载期间图上
+  显示的还是**上一次的旧网格**,也就是说眼睛盯着的那块地方恰恰什么都不说。
+  每跳一次重新居中一次,这样加载期间平移缩放它不会跑出屏幕。
+- **超过 20 秒才追加解释**:`cold cache, reading GB off disk. Changing
+  range abandons the result, but cannot stop the scan.`
+  后半句是必须的 —— `_retire_worker` 只断信号、**停不掉 sqlite**。
+  换个范围界面马上能用,但盘不会还给你。热查询(1d 热态 3.06 秒)
+  碰不到这个门槛。
+- **tick 不打印到 console**(`_set_hist_status(log=False)`)。
+  一秒一行 × 69 分钟 = 4,140 行,会把采集器和行情的输出全埋了。
+- 结果到了、报错了、切回 Live、关窗口 —— **四条路都停表清横幅**。
+
+### 顺带
+
+`_query_latest_snapshot` 的 docstring 里那句「uses a plain sqlite3
+connection (no URI mode) to avoid Windows path issues」已经成假 ——
+`read_only` 现在就是走 URI 的 `mode=ro`(见 v0.107.12)。当时记下的
+Windows 路径担心没有发生:`Path.as_uri()` 处理盘符和空格都正常,
+带 `#`、带中文的路径也测过。
+
+### 测试
+
+`tests/analysis/test_liq_hm_history_async.py` 加 11 条。
+变异 **10/10**:秒数不动、横幅不显示、只定位一次不跟视图、结果回来不停表、
+切 Live 不停表、tick 每秒打印……每一个都红在它该红的那条测试上。
+
+中途翻过一次车:在 `__init__` 里写了 `self._hist_overlay = None`,
+但 `_build_chart()` 在那之前就跑完了,那句直接把建好的 TextItem 抹成 None。
+5 条测试红,已修,原因写进注释了。
+
+**这个改动不会让 1d 变快一点。**它只是让等待变得可读。真正的慢在读路径:
+`idx_obsnap_code_ts` 只有 `(code, ts)`,而 `bucketed_snapshots` 的子查询
+要 `svr_bid_ts`/`svr_ask_ts`,`EXPLAIN` 里是 `USING INDEX` 不是
+`USING COVERING INDEX` —— 385,010 行逐行回表,最后只留 3,878 个 rowid。
+候选解是覆盖索引 `(code, ts, svr_bid_ts, svr_ask_ts)`,**只有结构证据,
+没有实测**,单独开票。
+
 ## v0.107.12 - 一条连接两个线程的事务损坏,read_only 不只读,prune 换 cutoff+分块 (2026-12-02)
 
 ### 这不是 12-01 发现的新 bug,是跑了半年的老洞

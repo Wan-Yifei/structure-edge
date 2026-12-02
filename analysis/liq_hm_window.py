@@ -318,7 +318,13 @@ MAX_HIST_COLS = 4000
 HIST_RANGES = [("Live", 0), ("30m", 1800), ("1h", 3600), ("2h", 7200),
                ("6h", 21600), ("1d", 86400), ("All", None)]
 
-MAX_COLS_DEF = 240   # columns kept in memory  (4 min at 1 s/col -- raise via
+# After this long in one query, the status line stops saying only "loading"
+# and starts saying why. Short enough that a warm 1d (3.06 s, see
+# _HistoryWorker) never shows it, long enough that a cold 30m does -- and a
+# cold 30m is already 78-139 s, which is where "is it frozen?" starts.
+_HIST_SLOW_HINT_SECS = 20
+
+MAX_COLS_DEF = 240  # columns kept in memory  (4 min at 1 s/col -- raise via
                       # the "History" spinbox, range 60-1440, for more
                       # lookback at the cost of a wider/denser grid)
 _NEAR_TOUCH_MIN_LEVELS = 5    # always keep at least this many levels/side,
@@ -359,7 +365,15 @@ def _query_latest_snapshot(code: str) -> list[dict]:
     60 BID + 60 ASK for US LV2) -- no LIMIT is applied here, so whatever the
     collector stored for that timestamp comes back in full.
 
-    Uses a plain sqlite3 connection (no URI mode) to avoid Windows path issues.
+    This used to say the store "uses a plain sqlite3 connection (no URI
+    mode) to avoid Windows path issues". That is no longer true: read_only
+    now opens `<uri>?mode=ro` precisely because the plain connection was
+    writable, so read_only=True named one thing and did another. The
+    Windows path worry it recorded did not materialise -- Path.as_uri()
+    handles the drive letter and the spaces -- and the explicit
+    _DB_PATH.exists() check below is what keeps the stricter connection
+    from raising on a machine where the collector has never run.
+
     ts is included so callers can use it for iceberg/spoof detection.
     """
     if not _DB_PATH.exists():
@@ -1131,6 +1145,28 @@ class LiqHmWindow(QWidget):
         self._refill_timer.timeout.connect(self._refill_after_rebuild)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_tick)
+        # Counts up in the status line, once a second, while a replay query
+        # is in flight.
+        #
+        # The status line already said "loading 1d ...", and that sentence
+        # was read as a frozen window -- correctly, in the sense that there
+        # was no way to tell it apart from one. A long preset on a cold page
+        # cache is minutes: _HistoryWorker measured a 30m preset at 78-139 s
+        # and a 1d at 69 minutes on a contended machine.
+        #
+        # A moving number is not decoration here. This timer runs on the GUI
+        # thread, so digits that advance ARE the evidence that the GUI
+        # thread is not the blocked one -- which is the thing the user is
+        # actually trying to find out, and which a static label cannot say.
+        self._hist_tick = QTimer(self)
+        self._hist_tick.timeout.connect(self._on_hist_tick)
+        self._hist_started: float | None = None
+        self._hist_label   = ""
+        # No `self._hist_overlay = None` here: _build_chart() already ran
+        # (line ~1120) and the banner is one of the items it created, so an
+        # initialiser at this point destroys it. The readers getattr-guard
+        # instead, which they need anyway for the paths that run during
+        # set_code before the chart exists.
         # Coalescing timers. Single-shot, and armed only when not already
         # armed -- see _schedule_render for why the usual restart-on-every-
         # call debounce would starve here.
@@ -1515,6 +1551,21 @@ class LiqHmWindow(QWidget):
         self._time_lbl.setVisible(False)
         self._plot_widget.addItem(self._time_lbl, ignoreBounds=True)
 
+        # "Still loading" banner, centred over whatever the view is showing.
+        #
+        # On the chart, not only in the legend bar: during a replay load the
+        # chart keeps showing the PREVIOUS grid, so the one surface the eye
+        # is on is the one surface that says nothing. The legend bar is 8pt
+        # and shares its label with the colour key, which is how a status
+        # line can be present and still not be read.
+        #
+        # ignoreBounds, or this item's position would feed the auto-range it
+        # is positioned from.
+        self._hist_overlay = pg.TextItem(anchor=(0.5, 0.5), fill=_lbl_fill)
+        self._hist_overlay.setZValue(60)
+        self._hist_overlay.setVisible(False)
+        self._plot_widget.addItem(self._hist_overlay, ignoreBounds=True)
+
         # Mid-price path line — connects (bid+ask)/2 per column
         self._price_path_item = pg.PlotCurveItem(
             pen=pg.mkPen(color=(255, 255, 255, 180), width=1.5),
@@ -1810,6 +1861,9 @@ class LiqHmWindow(QWidget):
             _retire_worker(self._hist_worker)
             self._hist_worker = None
         self._hist_reload_pending = False
+        # Nothing is coming back for this grid any more, so the banner would
+        # otherwise sit over the new one counting a query nobody wants.
+        self._stop_hist_tick()
         self._absorb_ticks   = []
         self._absorb_last_ts = None
         self._needs_init = True
@@ -3637,7 +3691,7 @@ class LiqHmWindow(QWidget):
         # Before the early return below, so switching range while a query
         # is in flight says so: otherwise the label sits on the range the
         # user has already moved off until the first one lands.
-        self._set_hist_status(f"loading {self._hist_combo.currentText()} ...")
+        self._start_hist_tick(self._hist_combo.currentText())
 
         if self._hist_worker is not None:
             # One scan at a time WITHIN a replay. The longest preset covers
@@ -3691,6 +3745,11 @@ class LiqHmWindow(QWidget):
         run proved it: the check was deleted and every test still passed.
         """
         snaps, bucket, err = result
+
+        # Before the reload-pending branch, which re-enters _load_history and
+        # restarts the clock: what the user is waiting on from here is the
+        # NEW request, not the one that just landed.
+        self._stop_hist_tick()
 
         worker, self._hist_worker = self._hist_worker, None
         if worker is not None:
@@ -3805,10 +3864,71 @@ class LiqHmWindow(QWidget):
             f"{self._col_ts[0]:%m-%d %H:%M} - {self._col_ts[-1]:%m-%d %H:%M}"
             f"  (drag to scroll, {note})")
 
-    def _set_hist_status(self, msg: str) -> None:
-        print(f"[liqhm] {msg}", flush=True)
+    def _set_hist_status(self, msg: str, log: bool = True) -> None:
+        """Put one line in the legend bar, and by default on the console.
+
+        log=False exists for the once-a-second progress tick: the console
+        line is for reading after the fact, and one per second over a
+        69-minute query buries everything the collector and the feed print
+        beside it.
+        """
+        if log:
+            print(f"[liqhm] {msg}", flush=True)
         if hasattr(self, "_legend_lbl") and self._legend_lbl is not None:
             self._legend_lbl.setText(msg)
+
+    def _start_hist_tick(self, label: str) -> None:
+        """Start counting up for a replay query that has just been issued."""
+        self._hist_label   = label
+        self._hist_started = time.monotonic()
+        self._on_hist_tick(log=True)   # 0:00 now, not in a second's time
+        self._hist_tick.start(1000)
+
+    def _stop_hist_tick(self) -> None:
+        """Stop counting and clear the banner.
+
+        getattr-guarded for the same reason _set_hist_status is: _reset_grid
+        runs from set_code, which a caller can reach before __init__ has
+        finished building the chart.
+        """
+        if getattr(self, "_hist_tick", None) is not None:
+            self._hist_tick.stop()
+        self._hist_started = None
+        if getattr(self, "_hist_overlay", None) is not None:
+            self._hist_overlay.setVisible(False)
+
+    def _on_hist_tick(self, log: bool = False) -> None:
+        if self._hist_started is None:
+            self._hist_tick.stop()
+            return
+        secs = int(time.monotonic() - self._hist_started)
+        clock = f"{secs // 60}:{secs % 60:02d}"
+        hint = ""
+        if secs >= _HIST_SLOW_HINT_SECS:
+            # Both halves are load-bearing. "cold cache" says the wait is
+            # disk, not a hang; the second half says what switching range
+            # does and does not buy, because _retire_worker disconnects the
+            # result but cannot stop sqlite -- so abandoning a 1d does not
+            # give the disk back to the 30m that replaces it.
+            hint = ("  --  cold cache, reading GB off disk. Changing range "
+                    "abandons the result, but cannot stop the scan.")
+        self._set_hist_status(f"loading {self._hist_label} ... {clock}{hint}",
+                              log=log)
+
+        overlay = getattr(self, "_hist_overlay", None)
+        if overlay is None:
+            return
+        # Re-centred every tick rather than once: the view can be panned or
+        # zoomed while the query runs -- the whole point of moving it off
+        # the GUI thread -- and a banner left at the old centre drifts off
+        # screen exactly when it is being watched.
+        (x0, x1), (y0, y1) = \
+            self._plot_widget.getPlotItem().getViewBox().viewRange()
+        overlay.setHtml(
+            f'<div style="color:#ffffff;font-size:11pt;">'
+            f'loading {self._hist_label} &nbsp;{clock}</div>')
+        overlay.setPos((x0 + x1) / 2, (y0 + y1) / 2)
+        overlay.setVisible(True)
 
     def _on_max_cols_changed(self) -> None:
         if self._hist_secs is not False:
@@ -3877,6 +3997,7 @@ class LiqHmWindow(QWidget):
         self._refill_timer.stop()
         self._render_timer.stop()
         self._marker_timer.stop()
+        self._hist_tick.stop()
         self._stop_push()
         for w in (self._worker, self._bulk_worker, self._absorb_worker,
                   self._hist_worker):
