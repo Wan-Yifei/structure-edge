@@ -29,9 +29,11 @@ left in place rather than dropped automatically; see drop_legacy_table().
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import pathlib
+import threading
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -69,6 +71,56 @@ CREATE INDEX IF NOT EXISTS idx_obsnap_code_ts ON ob_snapshots (code, ts);
 # 240-column window asks for, at about 36 MB per code. The old row-based
 # budget of 1000 came out to 8 snapshots.
 _DEFAULT_KEEP_SNAPSHOTS = 20_000
+
+
+# Rows prune() deletes per transaction, and so per hold of the lock.
+#
+# This number does not change how much work a prune does. It changes how
+# long the SDK's push thread can be kept out at a stretch, which is the
+# thing that was actually hurting: a steady-state cycle deletes ~800 rows
+# and the deletion floor is ~3.3 ms/row of cold page reads, so one
+# undivided DELETE blocks inserts for ~2.6 s and the whole cycle measured
+# ~5 s. At 50 the worst wait is ~0.17 s.
+#
+# Not smaller, because each chunk is its own transaction and the WAL
+# pages are paid per chunk. A 400-row prune over 20,000 rows carrying
+# production's ~1,411 B of JSON each, after a TRUNCATE checkpoint:
+#
+#     chunk=  1    1,010 pages *      (1,617 with autocheckpoint off)
+#     chunk= 10      249
+#     chunk= 50       56
+#     chunk=400       10
+#
+# * capped, not measured: SQLite's default wal_autocheckpoint is 1000
+#   pages, so chunk=1 is a high-water mark sitting on the threshold
+#   rather than a reading. Only that row is affected -- the other three
+#   never reach 1000 and are identical with autocheckpoint off.
+#
+# So 50 writes ~5.6x the WAL of one undivided delete, and 10 would write
+# ~25x. The curve is monotone and roughly 1/chunk ABOVE chunk=10; below
+# that the cap and page rewriting take it off any clean law, so do not
+# extrapolate it.
+#
+# NOT because of fsync: _SETUP_SQL sets synchronous=NORMAL, and in WAL
+# mode that does not sync on commit (0.022 ms/commit against 0.023 for
+# OFF and 0.504 for FULL -- NORMAL and OFF within 5%, FULL 20x both).
+# An earlier version of this comment blamed fsync and claimed a knee
+# "below ~10"; there is no knee, and the timings it was read off came
+# from a warm temporary database whose delete floor is 0.010 ms/row
+# against production's 3.3 ms/row of cold page reads -- a régime where
+# prune does not run. (These WAL and commit figures are all from a
+# temporary database on C:; the live file is on a 7200 rpm E:, where
+# FULL would be milliseconds rather than 0.5 ms. The conclusion that
+# NORMAL does not sync does not depend on that.)
+#
+# Not larger: 50 chunks of the production floor is ~0.17 s, already a
+# sixth of a second of somebody else's latency.
+#
+# Watch after deploying: the extra WAL is ~5 MiB per checkpoint interval
+# against ~16 MiB from the inserts, so prune's share of the WAL goes
+# from ~6% to ~25%. It shows up as `wal=N` in the collector's
+# "WAL checkpoint (PASSIVE)" line.
+_PRUNE_CHUNK = 50
 
 
 # Seconds to subtract from a snapshot's server receive stamp to put it on the
@@ -165,18 +217,209 @@ def _et_offset_secs(when: datetime) -> int:
 
 
 class OrderBookStore:
-    """Read/write access to order_book.db."""
+    """Read/write access to order_book.db.
+
+    WRITES ARE LOCKED, READS ARE NOT, and that asymmetry is safe because
+    of who calls what, NOT because unlocked reads are harmless. Three
+    separate facts, kept apart here because an earlier draft ran them
+    together and used the first to vouch for the other two:
+
+      1. A reader ON ITS OWN CONNECTION is not blocked by a writer.
+         Measured: 0.925s -> 1.05s for a large read while an uncommitted
+         280,000-row DELETE was open, and a 53ms median -> 63ms for small
+         queries. This is the WAL property, and it is all these numbers
+         say.
+      2. A read on the SAME connection as an in-flight write is NOT
+         merely slower -- it returns the wrong answer. Measured on a
+         300,000-row table with that same uncommitted DELETE open: the
+         read came back with 20,000 rows. It sees the writer's
+         uncommitted intermediate state.
+      3. Two threads issuing nothing but SELECTs on one connection raise
+         `InterfaceError: bad parameter or other API misuse` within
+         seconds. At the pysqlite object level "reads need no lock" is
+         simply false.
+
+    So what makes this class safe today is the CALL GRAPH, and it was
+    checked rather than assumed: every reader -- dom_window,
+    liq_hm_window (x3), trade_viewer_qt (x2) and four scripts -- opens
+    its own connection with `with OrderBookStore(..., read_only=True)`,
+    and the collector's process never reads at all (the watchdog prunes
+    and checkpoints, the SDK thread inserts, and prune's `codes` comes
+    from configuration rather than from store.codes()).
+
+    CACHING A STORE AND SHARING IT ACROSS THREADS BREAKS ALL OF THIS
+    IMMEDIATELY. That is worth saying out loud because "stop reopening
+    the database on every repaint" is the obvious next viewer
+    optimisation, and it is exactly the change this class cannot take as
+    written.
+
+    One more edge, independent of threads: any transaction left open on
+    this connection makes checkpoint() fail with "database table is
+    locked" -- including a read cursor that has not been drained. Every
+    read method here drains immediately (fetchall, or a fetchone on a
+    temporary cursor), so the hazard needs a read still in flight on
+    another thread, not merely a read somewhere in the process.
+    """
 
     def __init__(self, db_path: str | pathlib.Path = _DEFAULT_DB,
                  read_only: bool = False):
         self._path = pathlib.Path(db_path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_only = read_only
+        # check_same_thread=False hands out a connection Python will not
+        # police, so this class has to. Reentrant because the guarded
+        # methods nest: prune() enumerates the codes and deletes under one
+        # hold, and _write() is taken inside it.
+        self._lock = threading.RLock()
         if read_only:
-            self._con = sqlite3.connect(str(self._path), check_same_thread=False)
+            # mode=ro, not a bare connect. Both branches used to call the
+            # SAME sqlite3.connect, so read_only=True skipped the schema
+            # setup and nothing else -- it handed back a fully writable
+            # connection while its name promised the opposite. Checked
+            # 2026-12-01 on the old code: a CREATE TABLE through a
+            # read_only=True store succeeded. On the fixed connection that
+            # same CREATE TABLE raises "attempt to write a readonly
+            # database".
+            #
+            # That CREATE TABLE is the WHOLE of the evidence. An earlier
+            # draft also cited "PRAGMA query_only read 0", which proves
+            # nothing: query_only reads 0 on BOTH connections. mode=ro is
+            # enforced by the VFS opening the file read-only, not by that
+            # flag, so the reading is identical on the broken and the fixed
+            # side and cannot tell them apart.
+            #
+            # Every viewer and the DOM window open the collector's live
+            # database this way.
+            #
+            # A missing file now raises instead of being created empty.
+            # That is wanted: a reader that creates the file gets a
+            # database whose first query fails with "no such table",
+            # which is a worse way to find out the path is wrong.
+            self._con = sqlite3.connect(
+                f"{self._path.resolve().as_uri()}?mode=ro", uri=True,
+                check_same_thread=False)
         else:
-            self._con = sqlite3.connect(str(self._path), check_same_thread=False)
-            self._con.executescript(_SETUP_SQL)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._con = sqlite3.connect(str(self._path),
+                                        check_same_thread=False)
+            # _SETUP_SQL opens with PRAGMA journal_mode=WAL, and a PRAGMA
+            # inside an OPEN transaction does not do what it says.
+            # Measured: with a write transaction open,
+            # `PRAGMA journal_mode=WAL` returns 'delete' and leaves the
+            # mode at 'delete', silently; the `synchronous=NORMAL` on the
+            # next line is louder and raises "Safety level may not be
+            # changed inside a transaction".
+            #
+            # Running it from inside _write() is nonetheless fine, and
+            # NO MECHANISM IS CLAIMED HERE for why. Three different ones
+            # were written into this comment and two were measured false:
+            # "executescript's implicit COMMIT rescues it" (it does
+            # commit, but that is not what makes this work), and "it
+            # depends on this block staying first, before any insert"
+            # (with a write transaction genuinely open, executescript
+            # still leaves journal_mode 'wal'). The guess rate here is
+            # bad enough that the honest thing is a test rather than a
+            # story: test_a_fresh_database_is_in_wal_mode asserts the
+            # outcome, because for journal_mode the failure is silent.
+            with self._write() as con:
+                con.executescript(_SETUP_SQL)
             self._ensure_columns()
+
+    @contextlib.contextmanager
+    def _write(self):
+        """Hold the connection for one write and commit it, as a unit.
+
+        THE BUG THIS EXISTS FOR. One store, one sqlite3 connection, used by
+        two threads of analysis/order_book_collector.py: the SDK push
+        thread calls insert_snapshot, and the watchdog thread calls prune
+        and the checkpoint. Neither file held a lock -- grep for Lock() in
+        either found nothing.
+
+        BOTH LAYERS BROKE, and an earlier draft of this docstring said only
+        one did ("the damage is not at the C level"). That was wrong and is
+        retracted. Running the unguarded code 30 times under two threads
+        failed 30/30, and 16 of those 30 raised
+
+            SystemError: error return without exception set
+
+        which is pysqlite's own object state, not a transaction outcome --
+        the C-level mutex serializes each sqlite3_step, but nothing
+        serializes the Python object across statements.
+
+        The transaction layer is the half that is easy to state. Each writer
+        ran `execute` then `commit` as two separate steps (CPython's
+        commit() is itself two: read sqlite3_get_autocommit, then issue
+        COMMIT), so the watchdog's commit could land between the push
+        thread's insert and its commit, and the push thread's commit then
+        found nothing to end.
+
+        THIS IS NOT A NEW BUG, and an earlier draft of this docstring made
+        it look like one by quoting "four times on 2026-12-01" from a
+        fifteen-minute window. Counted properly in
+        logs/analysis/scheduler.log: 101 times on 2026-12-01 alone, on
+        138 separate days, the earliest 2026-06-02. Even the window that
+        was quoted has five lines, not four -- 19:57:40 was left out.
+
+            19:56:33 Prune failed: cannot commit - no transaction is active
+            19:57:40 WAL checkpoint failed: database table is locked
+            20:00:54 Prune failed: error return without exception set
+            20:08:26 WAL checkpoint failed: database table is locked
+            20:10:39 sqlite3.OperationalError: cannot commit ...
+
+        Six months of this read as intermittent flakiness because nobody
+        put a denominator under it.
+
+        The third of those has a SINGLE-THREADED cause, which is harder
+        evidence than any interleaving story and was found only by running
+        it. The old prune() opened its transaction on the first DELETE and
+        committed only `if deleted`; a cycle that deleted nothing therefore
+        returned with the write transaction still open, and the next
+        checkpoint ran into it. Reproduced against git HEAD:
+
+            OLD: prune deleted=0 -> in_transaction True
+                 checkpoint -> OperationalError: database table is locked
+            NEW: prune deleted=0 -> in_transaction False
+                 checkpoint -> (0, 12, 12)
+
+        The quieter half is worse than the errors: an insert swept into the
+        watchdog's open DELETE is invisible to every OTHER connection until
+        that DELETE commits. The heatmap reads on its own connection, so a
+        run of snapshots stops arriving and then lands at once -- which is
+        what a flat stretch on the heatmap looks like.
+
+        Commit happens here and nowhere else, so "statement without its
+        commit" is not a shape this class can be written in any more.
+
+        The commit is INSIDE the try. Outside it -- where it was first
+        written -- a commit that raises skips the rollback, leaves the
+        transaction open, and hands it to the next writer: precisely the
+        shape above, reintroduced by the guard meant to remove it.
+        """
+        with self._lock:
+            try:
+                yield self._con
+                self._con.commit()
+            except BaseException:
+                self._con.rollback()
+                raise
+
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple:
+        """Run a WAL checkpoint under the same lock as the writes.
+
+        Public because the collector used to reach in and run the PRAGMA on
+        store._con directly, which is how the watchdog thread got at the
+        connection without the lock at all. The 3-tuple SQLite returns
+        (busy, wal_pages, moved_pages) is handed back rather than dropped:
+        a PASSIVE checkpoint that cannot reset the WAL reports busy=1 and
+        is otherwise indistinguishable from one that did.
+
+        Not wrapped in _write: a checkpoint must not run inside a write
+        transaction, and committing after it would open one.
+        """
+        if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"unknown checkpoint mode: {mode}")
+        with self._lock:
+            return self._con.execute(
+                f"PRAGMA wal_checkpoint({mode})").fetchone()
 
     def _ensure_columns(self) -> None:
         """Add columns to a database created before they existed.
@@ -187,13 +430,15 @@ class OrderBookStore:
         stays absent until a restart adds it.
         """
         try:
-            cols = {r[1] for r in self._con.execute(
-                "PRAGMA table_info(ob_snapshots)")}
-            for name, decl in (("svr_bid_ts", "REAL"), ("svr_ask_ts", "REAL")):
-                if name not in cols:
-                    self._con.execute(
-                        f"ALTER TABLE ob_snapshots ADD COLUMN {name} {decl}")
-            self._con.commit()
+            with self._write() as con:
+                cols = {r[1] for r in con.execute(
+                    "PRAGMA table_info(ob_snapshots)")}
+                for name, decl in (("svr_bid_ts", "REAL"),
+                                   ("svr_ask_ts", "REAL")):
+                    if name not in cols:
+                        con.execute(
+                            f"ALTER TABLE ob_snapshots "
+                            f"ADD COLUMN {name} {decl}")
         except Exception as exc:
             print(f"[OrderBookStore] could not add columns: {exc}", flush=True)
 
@@ -226,15 +471,15 @@ class OrderBookStore:
         a = [[float(p), int(v)] for p, v in asks]
         if not b and not a:
             return 0
-        self._con.execute(
-            "INSERT INTO ob_snapshots (code, ts, bids, asks, "
-            "svr_bid_ts, svr_ask_ts) VALUES (?, ?, ?, ?, ?, ?)",
-            (code, _ts_str(ts), json.dumps(b, separators=(",", ":")),
-             json.dumps(a, separators=(",", ":")),
-             (float(svr_bid_ts) if svr_bid_ts else None),
-             (float(svr_ask_ts) if svr_ask_ts else None)),
-        )
-        self._con.commit()
+        with self._write() as con:
+            con.execute(
+                "INSERT INTO ob_snapshots (code, ts, bids, asks, "
+                "svr_bid_ts, svr_ask_ts) VALUES (?, ?, ?, ?, ?, ?)",
+                (code, _ts_str(ts), json.dumps(b, separators=(",", ":")),
+                 json.dumps(a, separators=(",", ":")),
+                 (float(svr_bid_ts) if svr_bid_ts else None),
+                 (float(svr_ask_ts) if svr_ask_ts else None)),
+            )
         # Levels, not rows. One row is written now, but callers use this as
         # "how much book did I capture" -- the collector's session counter and
         # its first-snapshot log both read it that way.
@@ -538,7 +783,8 @@ class OrderBookStore:
         ).fetchone()[0]
 
     def prune(self, keep: int = _DEFAULT_KEEP_SNAPSHOTS,
-              codes: list[str] | None = None) -> int:
+              codes: list[str] | None = None,
+              chunk: int = _PRUNE_CHUNK) -> int:
         """Keep only the most recent *keep* SNAPSHOTS per code.
 
         Snapshots, not rows -- the distinction used to matter and was wrong.
@@ -552,26 +798,172 @@ class OrderBookStore:
         TickStore.prune_older_than's codes-list pattern). Defaults to every
         code currently in the table.
 
+        chunk: rows deleted per transaction. See _PRUNE_CHUNK.
+
         Returns snapshots deleted.
+
+        WHAT THIS COSTS THE PUSH THREAD, which is the reason for the
+        shape below. The collector's watchdog calls this every 60 s and
+        the SDK's push thread calls insert_snapshot; they share _lock, so
+        for as long as a prune holds it the feed is stalled. Measured on
+        the live database, 2026-12-02:
+
+            SDK "Push callback use too much time", daily median
+                11-17..12-02:  3.1 - 5.2 s, no trend
+                (3.1 - 4.6 excluding four part-days). THE SAMPLE IS
+                LEFT-TRUNCATED: the SDK logs this line only at >= 2 s
+                (open_context_base.py, _push_handler_time_warn = 2), so
+                it is the median of the stalls bad enough to be
+                reported, not the median stall. Checked: zero lines
+                under 2 s in fourteen days.
+
+                JUDGE THIS CHANGE BY THE COUNT PER DAY, not by that
+                median. 1,100 - 1,900, counting only [ob_collector]
+                proto=3013 lines -- scheduler.log carries the same
+                warning from the tick collector (proto=3011, ~50/day),
+                which prune cannot touch. If chunking works, the stalls
+                it removes fall below 2 s and leave the sample
+                altogether, and the median of what is left can sit
+                still or even rise.
+            watchdog loop body (interval between two `Pruned` log lines
+                minus its own 60 s wait), last 60 cycles:  5.0 s
+
+        and the 5 s splits in two, both measured from the read side:
+
+            the NOT IN scan and probe, both codes          2.75 s
+            cold table-page reads for the ~800 deleted rows 2.6 s
+                                                      total ~5.3 s
+
+        The first half is what the cutoff below removes. THE SECOND HALF
+        IS NOT REMOVABLE by any SQL: deleting a row means touching that
+        row's own page, those pages were written ~6.7 days ago, and they
+        are scattered over a 7 GB file on a 7200 rpm disk (3.3 ms/row,
+        median of ten non-overlapping 400-row blocks). So this is not a
+        fix that makes prune fast -- the floor is ~2.6 s. It is a fix
+        that stops prune holding the lock for all of it.
+
+        ONE HOLD IS STILL UNINTERRUPTIBLE: the cutoff lookup. `LIMIT 1
+        OFFSET keep` walks keep index entries, which is linear in the
+        OFFSET -- 1.6 / 10.3 / 16.7 ms at offsets of 20k / 80k / 200k,
+        settling at ~75 ns an entry, so ~103-115 ms at the live keep of
+        1,372,680, and 0.14 s measured warm against
+        the real file. Cold, just after a collector restart on a 7 GB
+        database and a 7200 rpm disk, expect considerably worse. So the
+        worst single wait a push can see is that lookup plus one chunk,
+        not one chunk.
+
+        AND THE DAMAGE WAS NOT ONLY A STALL. The handler takes `ts` with
+        datetime.now() on the line before it calls insert_snapshot, so a
+        push that the SDK queued while a prune held the lock is stamped
+        when its callback finally RUNS, not when the book arrived. The
+        queue then drains in a burst and a run of books that were seconds
+        apart lands with timestamps tens of milliseconds apart. (An
+        earlier draft of this paragraph said the stamp was taken "before
+        it blocks" and then drew the opposite conclusion from it; if that
+        had been true no compression could happen.) Measured
+        against the server's own clock, which the local block cannot
+        move: in the 6 s after a prune, ts - svr_ts has p90 3.92 s and a
+        max of 11.50 s, against p90 0.12 s / max 0.32 s in a control
+        window 30 s later. Both codes agree to 0.01 s (11.50 / 11.49),
+        which is what one shared lock looks like. `ts` is the index
+        column, the heatmap's range key and this method's own sort key.
         """
+        # A negative keep is refused rather than passed through. The old
+        # NOT IN form treated it as "no limit" (SQLite reads LIMIT -1 that
+        # way) and so deleted nothing; the cutoff form below reads
+        # OFFSET -1 as OFFSET 0 and would delete THE WHOLE TABLE. Nothing
+        # calls it with a negative today -- keep comes from _keep_for_hours
+        # on a positive constant -- so this guard is here because the two
+        # spellings disagree about it, not because anyone asked.
+        if keep < 0:
+            return 0
+        chunk = max(1, chunk)
+
+        # NO lock held across the whole method, which is the change. The
+        # enumeration takes it, and each chunk takes it again inside
+        # _write(); between chunks it is free, and a waiting
+        # insert_snapshot gets in. Holding it across the loop -- as this
+        # did -- would make the chunking decorative.
         if codes is None:
-            codes = [r[0] for r in self._con.execute(
-                "SELECT DISTINCT code FROM ob_snapshots"
-            ).fetchall()]
+            with self._lock:
+                codes = [r[0] for r in self._con.execute(
+                    "SELECT DISTINCT code FROM ob_snapshots"
+                ).fetchall()]
+
         deleted = 0
         for code in codes:
-            # rowid, not ts: two snapshots can share a timestamp, and a
-            # ts-based NOT IN would either keep or delete both of them.
-            cur = self._con.execute(
-                "DELETE FROM ob_snapshots WHERE code = ? AND rowid NOT IN ("
-                "  SELECT rowid FROM ob_snapshots WHERE code = ?"
-                "  ORDER BY ts DESC, rowid DESC LIMIT ?"
-                ")",
-                [code, code, keep],
-            )
-            deleted += cur.rowcount
-        if deleted:
-            self._con.commit()
+            # The cutoff is the FIRST row that must go, not the last one
+            # kept: OFFSET keep steps past the keep newest and lands on
+            # the one after. Hence `<=` below, and this is not a detail --
+            # with `<` it keeps keep+1 rows. Checked by brute force
+            # against the old NOT IN over shapes including ties on ts,
+            # a clock that stepped backwards, several codes interleaved,
+            # keep=0 and keep past the end: `<` disagreed on 45 of 60
+            # cases, `<=` on none.
+            #
+            # (ts, rowid) is a row value, the same ordering key the old
+            # ORDER BY ts DESC, rowid DESC used, which is why the two
+            # keep the same rows. SQLite has had row values since 3.15;
+            # this runs on 3.47.1.
+            with self._lock:
+                cut = self._con.execute(
+                    "SELECT ts, rowid FROM ob_snapshots WHERE code = ? "
+                    "ORDER BY ts DESC, rowid DESC LIMIT 1 OFFSET ?",
+                    [code, keep],
+                ).fetchone()
+            if cut is None:
+                continue        # fewer than `keep` rows for this code
+
+            # The cutoff stays usable while other threads insert between
+            # chunks -- but as a MARGIN, not an invariant, and the
+            # difference is worth stating because the old single DELETE
+            # did not need one. A new row's rowid always exceeds the
+            # cutoff's, so `(ts, rowid) <= cut` can only catch it if its
+            # ts is strictly older than the cutoff's. That is possible:
+            # staged deliberately with a 4,000-row table, keep=2,000 and
+            # an inserter writing ts 3,000 s in the past, 86 of 86
+            # concurrent inserts were eaten.
+            #
+            # What makes it safe here is distance. At the COLLECTOR's
+            # retention settings the cutoff is 6.5 h old (default) or
+            # 61.5 h (the two live codes); at THIS MODULE's own
+            # _DEFAULT_KEEP_SNAPSHOTS it is ~50 min. Those are different
+            # numbers and an earlier version of this comment attributed
+            # the collector's to "the default keep", eight times too
+            # generous for a caller taking the default here.
+            #
+            # Against that: a Windows clock step, at most 1.65 s
+            # measured. Margin ~1,800x at 50 min, ~134,000x at 61.5 h.
+            #
+            # The 11.5 s figure above is NOT the other side of this.
+            # It is ts - svr_ts, the local stamp running LATE, which
+            # moves a row away from the cutoff rather than toward it.
+            # And the pushes drain through one SDK thread, so within a
+            # code the stamps stay ordered however compressed they are.
+            # Backward motion has one source only, the clock step.
+            #
+            # rowid reuse needs the row holding the MAX rowid to be
+            # deleted -- not the whole table. keep >= 1 leaves each
+            # code's newest row, so the maximum survives and no reuse
+            # occurs. The exception is the staged backward-clock case
+            # above, where the row being eaten IS the maximum.
+            while True:
+                with self._write() as con:
+                    # Not `DELETE ... LIMIT`: this interpreter's SQLite is
+                    # not built with SQLITE_ENABLE_UPDATE_DELETE_LIMIT and
+                    # rejects that as a syntax error. The subselect does
+                    # the same job and still drives (code, ts).
+                    n = con.execute(
+                        "DELETE FROM ob_snapshots WHERE rowid IN ("
+                        "  SELECT rowid FROM ob_snapshots "
+                        "  WHERE code = ? AND (ts, rowid) <= (?, ?) "
+                        "  ORDER BY ts LIMIT ?"
+                        ")",
+                        [code, cut[0], cut[1], chunk],
+                    ).rowcount
+                deleted += n
+                if n < chunk:
+                    break
         return deleted
 
     def drop_legacy_table(self) -> bool:
@@ -580,19 +972,31 @@ class OrderBookStore:
         Not called automatically: it is the user's data, and the file does not
         shrink until a VACUUM anyway. Returns whether a table was dropped.
         """
-        row = self._con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='order_book_snapshots'").fetchone()
-        if not row:
-            return False
-        self._con.execute("DROP TABLE order_book_snapshots")
-        self._con.commit()
+        with self._lock:
+            row = self._con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='order_book_snapshots'").fetchone()
+            if not row:
+                return False
+            with self._write() as con:
+                con.execute("DROP TABLE order_book_snapshots")
         return True
 
     # ── lifecycle ──────────────────────────────────────────────────────────────
 
     def close(self) -> None:
-        self._con.close()
+        """Close the connection, waiting for any write in progress.
+
+        Under the lock for the same reason the writes are: closing a
+        connection while another thread is mid-statement on it is the one
+        remaining way to reach the C object from two threads at once. No
+        failure was reproduced from this -- every store in the tree is
+        closed by the thread that built it, or by a `with` block on one
+        thread -- so this is the cheap half of "not disproved is not safe",
+        not a fix for anything observed.
+        """
+        with self._lock:
+            self._con.close()
 
     def __enter__(self):
         return self

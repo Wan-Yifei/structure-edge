@@ -1,5 +1,136 @@
 # Changelog
 
+## v0.107.12 - 一条连接两个线程的事务损坏,read_only 不只读,prune 换 cutoff+分块 (2026-12-02)
+
+### 这不是 12-01 发现的新 bug,是跑了半年的老洞
+
+`analysis/order_book_collector.py` 用**一个** `OrderBookStore`(一条 sqlite3
+连接,`check_same_thread=False`)跑**两个**线程:SDK 推送线程调
+`insert_snapshot`,watchdog 线程调 `prune` 和 checkpoint。两个文件里 grep
+`Lock()` 都是空的。
+
+最初是按「12-01 打印了四次」记的。**数错了两个数量级**:
+
+```
+那个 15 分钟窗口     5 行(漏了 19:57:40),不是 4
+12-01 当天           101 次
+有至少一次的日子      138 天,最早 2026-06-02
+```
+
+六个月、每天几十次,之所以读起来像偶发抖动,是因为**没人给它放分母**。
+
+### 两层都坏了,不只是事务层
+
+无锁代码两线程跑 30 次**全部抛异常**,其中 16 次是
+`SystemError: error return without exception set` —— 那是 pysqlite 的对象
+状态,不是事务结果。C 层的互斥量确实让每条 `sqlite3_step` 串行,但没有任何
+东西让 Python 对象在**语句之间**串行。
+
+事务层那一半好说:`execute` 和 `commit` 是两步(CPython 的 `commit()` 自己
+还是两步:读 `sqlite3_get_autocommit`,再发 COMMIT),所以一个线程的 commit
+能落在另一个线程的语句和它的 commit 中间。
+
+其中 `WAL checkpoint failed: database table is locked` 还有一个**单线程**成因,
+比任何交错故事都硬:旧 `prune()` 只在 `if deleted` 时提交,**删 0 行的周期
+就带着打开的写事务返回**,下一次 checkpoint 一头撞上去。对着 git HEAD 复现:
+
+```
+旧:prune deleted=0 → in_transaction True  → database table is locked
+新:prune deleted=0 → in_transaction False → (0, 12, 12)
+```
+
+### 改了什么
+
+- `OrderBookStore._lock = threading.RLock()`(可重入:`prune` 的枚举和删除嵌套)
+- 新增 `_write()` 上下文管理器:**持锁 → yield → commit,全在一个 `try` 里**。
+  `commit()` 在全类只出现这一处。
+  **commit 一开始写在 `try` 外面** —— 那样 commit 自己失败时会跳过 rollback、
+  把打开的事务交给下一个写方,正是这个守卫要消灭的形状。审计查出来的,
+  当时没有任何测试钉它。
+- 新增公开的 `checkpoint(mode)`,带 mode 白名单,返回 SQLite 的三元组
+- `analysis/order_book_collector.py` 改调 `store.checkpoint("PASSIVE")`,
+  不再伸手进 `store._con`
+- **`read_only=True` 现在真的只读**:`sqlite3.connect("<uri>?mode=ro", uri=True)`。
+  旧代码两个分支调同一个 `connect`,`read_only` 只是跳过建表 —— 通过这样一个
+  store 执行 `CREATE TABLE` 会**成功**。
+  (`PRAGMA query_only` 在新旧两边都读 0,**没有区分力**,别拿它当证据。)
+  行为变更:文件不存在时抛异常,不再静默建空库。8 种真实启动顺序都测过,
+  包括孤儿热 WAL 和 `-shm` 被删。
+
+### prune:cutoff + 分块
+
+旧写法让 SQLite 走完该 code 的每一条索引项,逐条去探一个 137 万 rowid 的
+名单(两个 code 合计 2.75 秒,每 60 秒一次,全程持锁)。
+
+现在先定 cutoff 再按区间分块删:
+
+```sql
+SELECT ts, rowid ... ORDER BY ts DESC, rowid DESC LIMIT 1 OFFSET ?   -- cutoff
+DELETE ... WHERE rowid IN (SELECT rowid ... WHERE code=? AND (ts,rowid) <= (?,?)
+                           ORDER BY ts LIMIT ?)                       -- 每块
+```
+
+**`<=` 不是 `<`。**`LIMIT 1 OFFSET keep` 落在**第一条该删的**行上,不是最后
+一条该留的;用 `<` 会多留一行。拿旧 SQL 原文当参照实现逐 rowid 对比:
+`<` 在 60 组里错 45 组,`<=` 零错。(审查独立跑了 1068 组,378 vs 0。)
+
+**外层锁去掉了。**它横跨整个循环,留着的话分块纯属摆设。现在枚举取一次锁,
+每个 chunk 在 `_write()` 里各取一次。
+
+**这不会让 prune 变快。**删一行必须摸到那一行自己的表页,那些页是 6.7 天前
+写的、散在 7 GB 文件里的机械盘上(实测 3.3 ms/行),5 秒里有 2.6 秒是这个,
+**任何 SQL 写法都省不掉**。变的是谁在等:推送线程的最坏单次等待,不是总时长。
+
+还有一个不只是卡顿的损害:handler 在调 `insert_snapshot` 前一行取 `ts`,
+所以 prune 期间被 SDK 排队的推送是在**回调真正跑起来**时才打戳。队列爆发式
+泄流,相隔数秒的 book 就被压进几十毫秒。拿不受本机阻塞影响的服务器钟当尺子:
+
+```
+                  n     中位    p90     max
+prune 后 0-6 s  1301   0.17s  3.92s  11.50s
++30 s 对照       770  -0.01s  0.12s   0.32s
+```
+
+两个 code 差 0.01 秒(11.50 / 11.49),正是共享一把锁该有的样子。
+`ts` 是索引列、是热力图区间查询的键、也是 prune 自己的排序键。
+
+### 实盘证据,带分母
+
+补丁版从 2026-12-01 23:56 起跑。一个 watchdog 周期算一次曝光:
+
+```
+12-01 23:00 .. 12-02 02:00          105 周期,  0 次错误
+基线 11-15..11-30 的 23/00/01 点   1,637 周期, 128 次 = 7.8%/周期
+```
+
+P(105 个周期全干净 | 基线) = **2e-4**。过去两周每个同样的夜窗都有错
+(11-15 的 11 次、11-26 的 17 次、11-29 的 13 次……),只有 12-01 是 0。
+窗内写入量(每周期删 415-421 个快照)和出错的 19-20 点同量级,
+**「夜里安静」解释不掉**。
+
+**checkpoint 那半句不算证据**:窗内只有 10 次 checkpoint,历史失败率 6.4%,
+P(全干净) ≈ 0.52。n=1 个窗口,代码变更和进程重启仍然绑在一起(弱绑定:
+这个 bug 不累积,而那 138 天里天天重启天天复发)。样本外要等下一个完整 RTH。
+
+### 测试
+
+`tests/feeds/test_order_book_store_threading.py`(32 条)把不变量钉在**连接**
+这一层:`_LockWatch` 代理默认拒绝,只放行 `select`/`explain`,其余一律要求
+持锁。它曾经按动词开头判断,结果 7 条探针语句漏掉 6 条
+(`DELETE\n FROM`、`INSERT\tINTO`、`VACUUM`、`PRAGMA`、CTE-DELETE……)。
+
+`tests/feeds/test_order_book_prune_cutoff.py`(26 条)拿旧 SQL 原文当参照
+实现,7 类表形状 × keep 0..n+2 逐 rowid 比;并发那条量的是**最大单次插入
+等待 < 0.6 × prune 时长**,带一条反向对照。
+
+**花名册那条测试挡住的是「悄悄加」,不是「不加锁」** —— 把新方法填进
+`_READERS` 一行就绿。这一点写进了模块 docstring,因为它的第一版承诺过头了。
+
+变异:prune 8/10、store 13/17,存活的全部在文档里写明理由。
+其中一条曾经是**假击杀**:P3 的变异文本是语法错误,模块根本没导入,
+全部测试在收集阶段 error,脚本数到 0 条 FAILED 却报 KILLED。
+两个脚本现在都带守卫:`rc != 0 且 0 条 FAILED 且无 HUNG` → 报 NOT RUN。
+
 ## v0.107.11 - 热力图吸收气泡的默认 MinΔ 从 6000 降到 2000 (2026-12-02)
 
 两处同步,和 v0.89.3 把它从 500 提到 6000 时改的是同样两处:

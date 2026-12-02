@@ -305,8 +305,13 @@ def _watchdog(state: dict, timeout_minutes: int, stop_event: threading.Event,
 
         if store is not None and tick_count % _CHECKPOINT_INTERVAL == 0:
             try:
-                store._con.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                log.info("WAL checkpoint (PASSIVE) done")
+                # store.checkpoint(), not store._con.execute(...). Reaching
+                # through to the connection is exactly how this thread used
+                # to touch it with no lock at all, while the SDK push
+                # thread was mid-insert on the same connection.
+                busy, wal_pages, moved = store.checkpoint("PASSIVE")
+                log.info("WAL checkpoint (PASSIVE): busy=%d wal=%d moved=%d",
+                         busy, wal_pages, moved)
             except Exception as exc:
                 log.warning("WAL checkpoint failed: %s", exc)
 
