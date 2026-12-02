@@ -133,7 +133,7 @@ DEFAULTS: dict[str, dict] = {
         "simb_levels": 3,
         "simb_ratio": 3.0,
         "simb_depth": 10,
-        "absorb_min_vol": 6000,
+        "absorb_min_vol": 2000,
     },
 }
 
