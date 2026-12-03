@@ -99,7 +99,9 @@ _OPT_STOP_GRACE_S = 15
 # at 16:25 -- three hours and nineteen minutes of tape, with zero scheduler
 # lines about it. That is the ONE instance on record. (2026-12-01 15:03-15:11
 # looks similar in the option lines alone, but all four collectors lost
-# OpenD together that afternoon -- an OpenD outage, not this failure.) The
+# OpenD together that afternoon and the whole machine went down without a
+# clean shutdown minutes later -- System log, Kernel-Power 41 -- so that
+# was the machine, not this failure.) The
 # stock collectors have had a no-writes restart for a long time; this path
 # had none.
 #
