@@ -90,6 +90,87 @@ _CODE_RE = __import__("re").compile(
 # were shutting down in parallel anyway.
 _OPT_STOP_GRACE_S = 15
 
+# Minutes an option collector may go without storing a NEW print, inside
+# regular hours, before it is taken for a zombie and restarted.
+#
+# The failure: the process is alive, so poll() says nothing, and it writes
+# nothing. 2026-12-02 the SPY collector lost its connection at 13:05:53,
+# failed to reconnect at 13:06:19 and then sat there until the window closed
+# at 16:25 -- three hours and nineteen minutes of tape, with zero scheduler
+# lines about it. That is the ONE instance on record. (2026-12-01 15:03-15:11
+# looks similar in the option lines alone, but all four collectors lost
+# OpenD together that afternoon -- an OpenD outage, not this failure.) The
+# stock collectors have had a no-writes restart for a long time; this path
+# had none.
+#
+# See _opt_stale_minutes for why the ruler is "did the newest print move"
+# and not "how old is the newest print".
+#
+# WHY 5 -- A JUDGMENT, NOT A DERIVED NUMBER. Two measurements bound it from
+# below, and they measure different things:
+#   * The FEED does not go quiet: on exchange time over 09:30-16:00 the
+#     longest gap between prints was 2.5 s / 4.8 s / 2.4 s for QQQ and
+#     2.2 s / 5.5 s for SPY on 2026-11-30, 12-01 and 12-02.
+#   * That says nothing about how long STORING can pause, which is what
+#     this check actually times. The only evidence there is coarse: the
+#     collectors' own telemetry counted new rows at every sample through
+#     regular hours on 11-30 and 12-02 (the QQQ collector's line: 150
+#     samples each, at most 201 s apart; the count it prints is for the
+#     whole store, not per underlying). So: no storing
+#     pause longer than about 3.5 minutes has been seen on those two
+#     days, and nothing finer is known.
+# Five is above both. Nothing measured says it could not be lower; a miss
+# at five costs about five minutes of tape against the three hours lost on
+# 12-02, and a false restart costs _OPT_STOP_GRACE_S of the Tk thread and a
+# re-pick of the contracts. The collector has NO remedy of its own for this
+# failure: check_not_blind only fires while its tick count is still zero.
+# THE FEED MEASUREMENT IS TWO INDEX ETFS. A thin underlying could
+# legitimately go five minutes without a print and would be restarted for
+# it, once per threshold; measure before adding one.
+_OPT_ZOMBIE_MIN = 5
+
+# Scheduler ticks between two looks at the option tape -- the same cadence
+# the tick and order book checks use.
+_OPT_ZOMBIE_EVERY = 15
+
+# Restarts without a single new print in between before the check gives up
+# on a symbol for the day and says so. Whatever keeps the newest print from
+# moving -- the feed down for everyone, or something this ruler cannot see
+# -- is then not something a fourth restart fixes, and each restart re-picks
+# the contracts.
+_OPT_ZOMBIE_MAX_RESTARTS = 3
+
+# Ceiling on the CPU side of the tape query, which runs on the Tk thread.
+# Past it the answer is "unknown", and unknown is the one input that can
+# never cause a restart. It is enforced from a progress handler, so it can
+# stop a query that is stepping through too much; it CANNOT interrupt one
+# blocked inside a single disk read. Measured warm on the live file,
+# 100-150 subscribed contracts: 0.2-1.5 ms for the query, 4-14 ms for the
+# whole call after hours, 3,300-4,900 VM steps. Cold is
+# unmeasured; the pages it needs are the ones the collector is appending to.
+_OPT_ZOMBIE_QUERY_S = 0.25
+
+# VM steps between two looks at that ceiling. It has to be far below the
+# query's whole length: at 5000 the handler was never called once and the
+# ceiling did nothing (found in review, 2026-12-02).
+_OPT_ZOMBIE_QUERY_STEPS = 100
+
+# Prints are only EXPECTED from the cash open. The collector is up from
+# 07:30, but the pre-market leg is sparse and stops at 09:25, so silence
+# there says nothing about the process.
+_OPT_RTH_OPEN = time(9, 30)
+
+# The newest print among the contracts THIS SESSION subscribed to for one
+# underlying: one (code, ts) index seek per subscribed contract, so the cost
+# is set by the subscription count and not by how much tape the other
+# underlyings have written. The count is how "subscribed, nothing stored
+# yet" is told apart from "no subscription found under this session key".
+_OPT_NEWEST_SQL = (
+    "SELECT COUNT(*), "
+    "MAX((SELECT MAX(ts) FROM option_ticks t WHERE t.code = s.code)) "
+    "FROM option_subscriptions s JOIN option_contracts c ON c.code = s.code "
+    "WHERE s.session = ? AND c.underlying = ?")
+
 # Pure ctypes: pywin32 is not a dependency here and should not become one
 # for twenty lines.
 _JOB = None
@@ -633,6 +714,12 @@ class SchedulerApp(tk.Tk):
         # second symbol's process was never tracked, never tailed and never
         # stopped.
         self._opt_procs: dict[str, subprocess.Popen] = {}
+        # Per underlying: (process, newest print seen, monotonic time it
+        # last moved). See _opt_stale_minutes.
+        self._opt_progress: dict[str, tuple] = {}
+        self._opt_zombie_ticks: dict[str, int] = {}
+        self._opt_zombie_strikes: dict[str, list] = {}
+        self._opt_blind: dict[str, list] = {}
         self._last_opt_reconcile_minute: tuple | None = None
         # Which symbols have already been reconciled today, and for which
         # day. Per SYMBOL, because the minute claim below is what made a
@@ -1500,6 +1587,9 @@ class SchedulerApp(tk.Tk):
                     # spawn is not yet a survival.
                     if not self._died_young(f"opt:{code}"):
                         self._collector_started(f"opt:{code}")
+                    # Alive is not the same as collecting -- see
+                    # _OPT_ZOMBIE_MIN.
+                    self._check_opt_zombie(code, et)
                     continue
                 key = f"opt:{code}"
                 if proc is not None:                   # exited on its own
@@ -1915,6 +2005,199 @@ class SchedulerApp(tk.Tk):
                     con.close()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _opt_prints_expected(et: datetime) -> bool:
+        """Is the option tape supposed to be moving right now?
+
+        Regular hours only, and the real close rather than 16:00: on a half
+        session the tape stops at 13:00 while the window stays open for its
+        pad, and judging those minutes would restart a healthy collector
+        for the exchange being shut.
+        """
+        day = et.date()
+        if not is_trading_day(day):
+            return False
+        return _OPT_RTH_OPEN <= et.time() < market_close_et(day)
+
+    @staticmethod
+    def _opt_newest_detail(session: str, underlying: str,
+                           db_path: pathlib.Path | None = None
+                           ) -> tuple[str | None, str]:
+        """The newest stored print for *underlying* this session, and why.
+
+        The first value is "" when contracts are subscribed and nothing is
+        stored yet, and None when the answer is unknown; the second says
+        why it is unknown, for the log. The two are kept apart because they
+        mean opposite things to the caller: "none yet" is a tape that is not
+        moving, "unknown" is no evidence at all.
+
+        Unknown covers: no database, a busy or unreadable one, a query past
+        its ceiling -- and NO SUBSCRIPTION FOUND under this session key.
+        That last one is our failure to see, not the collector's silence:
+        if the key ever stops matching what the collector writes, calling
+        it "nothing stored" would restart a healthy collector every
+        threshold for the whole session.
+
+        *db_path* is for tests; the scheduler always reads the live file.
+        """
+        if db_path is None:
+            db_path = (pathlib.Path(__file__).parent.parent
+                       / "db" / "option_ticks.db")
+        db_path = pathlib.Path(db_path)
+        if not db_path.exists():
+            return None, f"{db_path.name} does not exist"
+        con = None
+        try:
+            # Writable open plus query_only, for the reason _db_stale_minutes
+            # gives: a mode=ro URI cannot open a WAL database nobody else
+            # holds, which is the dead-collector case this exists for.
+            con = sqlite3.connect(str(db_path), timeout=0.5)
+            con.execute("PRAGMA query_only = 1")
+            deadline = time_mod.monotonic() + _OPT_ZOMBIE_QUERY_S
+            con.set_progress_handler(
+                lambda: 1 if time_mod.monotonic() > deadline else 0,
+                _OPT_ZOMBIE_QUERY_STEPS)
+            row = con.execute(_OPT_NEWEST_SQL, (session, underlying)).fetchone()
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        if not row or not row[0]:
+            return None, f"no subscription recorded for session {session!r}"
+        return row[1] or "", ""
+
+    @staticmethod
+    def _opt_newest_print(session: str, underlying: str,
+                          db_path: pathlib.Path | None = None) -> str | None:
+        """_opt_newest_detail without the reason."""
+        return SchedulerApp._opt_newest_detail(session, underlying, db_path)[0]
+
+    def _opt_unknown(self, code: str, proc, why: str, now: float) -> None:
+        """Say so, once per blind spell, when the tape stays unreadable.
+
+        Unknown never causes a restart, which makes it the quiet way for
+        this whole check to be switched off: a renamed column, a wrong
+        session key or a locked file all look the same from outside --
+        nothing ever happens. One line after a full threshold of it.
+        """
+        blind = getattr(self, "_opt_blind", None)
+        if blind is None:
+            blind = self._opt_blind = {}
+        entry = blind.get(code)
+        if entry is None or entry[0] is not proc:
+            blind[code] = [proc, now, False]
+            return
+        if entry[2] or (now - entry[1]) / 60.0 < _OPT_ZOMBIE_MIN:
+            return
+        entry[2] = True
+        self._log(f"[opt {code}] zombie check has been unable to read the "
+                  f"tape for {(now - entry[1]) / 60.0:.0f} min ({why}) — "
+                  f"this collector is NOT being watched")
+
+    def _opt_stale_minutes(self, code: str, et: datetime) -> float | None:
+        """Minutes since this collector last stored a NEW print, or None.
+
+        PROGRESS, NOT AGE. The stock collectors are judged by the age of
+        their newest row on the wall clock, and that ruler would be wrong
+        here: option_ticks.ts is EXCHANGE time, so a collector that is
+        behind -- alive, writing, working through a backlog -- shows a
+        newest row minutes old and would be restarted for it, throwing the
+        backlog away. That is not hypothetical: on 2026-12-02 the order
+        book collector ran up to 34 minutes behind for three hours while
+        writing the whole time.
+
+        So the question asked is whether the newest print MOVED between two
+        looks, timed on this process's own monotonic clock. A collector
+        that is behind keeps moving it; one that has stopped does not.
+
+        None means "no opinion" and can never cause a restart: outside
+        regular hours, and whenever the tape could not be read. Nothing is
+        recorded outside regular hours either, so the count starts at the
+        first look after the open and the quiet pre-market leg is never
+        charged to it.
+        """
+        seen = getattr(self, "_opt_progress", None)
+        if seen is None:
+            seen = self._opt_progress = {}
+        blind = getattr(self, "_opt_blind", None)
+        if blind is None:
+            blind = self._opt_blind = {}
+        if not self._opt_prints_expected(et):
+            return None
+        proc = self._opt_procs.get(code)
+        now = time_mod.monotonic()
+        # The session key is the ET date, as the collector writes it
+        # (option_tick_collector.main: session_day).
+        newest, why = self._opt_newest_detail(et.strftime("%Y-%m-%d"), code)
+        if newest is None:
+            self._opt_unknown(code, proc, why, now)
+            return None
+        blind.pop(code, None)
+        prev = seen.get(code)
+        # A different process starts from zero: the silence that got its
+        # predecessor restarted is not this one's.
+        if prev is None or prev[0] is not proc or prev[1] != newest:
+            seen[code] = (proc, newest, now)
+            return 0.0
+        return (now - prev[2]) / 60.0
+
+    def _check_opt_zombie(self, code: str, et: datetime) -> None:
+        """Restart an option collector that is alive and storing nothing.
+
+        Goes through _zombie_suspect for the same reason the stock
+        collectors do: the process has to be at least as old as the silence
+        it is blamed for, which is also the brake -- after a restart the
+        next one cannot come before a full threshold has passed.
+
+        The stop is _kill_opt. Expect it to cost the Tk thread the whole
+        _OPT_STOP_GRACE_S: 13 stops in the log up to 2026-12-02 ended in
+        terminate, healthy collectors included, so the clean exit is the
+        exception here and not the rule.
+
+        It gives up after _OPT_ZOMBIE_MAX_RESTARTS restarts with no new
+        print in between, until the tape moves or the day changes.
+        """
+        ticks = getattr(self, "_opt_zombie_ticks", None)
+        if ticks is None:
+            ticks = self._opt_zombie_ticks = {}
+        strikes = getattr(self, "_opt_zombie_strikes", None)
+        if strikes is None:
+            strikes = self._opt_zombie_strikes = {}
+        ticks[code] = ticks.get(code, 0) + 1
+        if ticks[code] % _OPT_ZOMBIE_EVERY:
+            return
+        stale = self._opt_stale_minutes(code, et)
+        newest = self._opt_progress.get(code, (None, None, None))[1]
+        # [restarts, newest print when last restarted, day, said so]
+        strike = strikes.get(code)
+        if strike is not None and (
+                strike[2] != et.date()
+                or (stale is not None and newest != strike[1])):
+            strikes.pop(code)           # it stored something: a clean slate
+            strike = None
+        if not self._zombie_suspect(f"opt:{code}", stale, _OPT_ZOMBIE_MIN):
+            return
+        if strike is not None and strike[0] >= _OPT_ZOMBIE_MAX_RESTARTS:
+            if not strike[3]:
+                strike[3] = True
+                self._log(f"[opt {code}] restarted {strike[0]} times without "
+                          f"one new print — giving up for today. This is "
+                          f"not something a restart fixes; check OpenD and "
+                          f"the feed")
+            return
+        self._log(f"[opt {code}] collector zombie (no new prints for "
+                  f"{stale:.0f} min) — restarting")
+        strikes[code] = [(strike[0] if strike else 0) + 1, newest,
+                         et.date(), False]
+        self._kill_opt([code])
+        self._opt_progress.pop(code, None)
+        ticks[code] = 0
+        self._launch_opt(code)
 
     def _ob_db_stale_minutes(self) -> float | None:
         return self._db_stale_minutes(

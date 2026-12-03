@@ -179,6 +179,18 @@ class _App:
     _collector_failed = mod.SchedulerApp._collector_failed
     _collector_started = mod.SchedulerApp._collector_started
     _kill_opt = mod.SchedulerApp._kill_opt
+    _check_opt_zombie = mod.SchedulerApp._check_opt_zombie
+    _opt_stale_minutes = mod.SchedulerApp._opt_stale_minutes
+    _opt_prints_expected = staticmethod(mod.SchedulerApp._opt_prints_expected)
+    _zombie_suspect = mod.SchedulerApp._zombie_suspect
+
+    _opt_unknown = mod.SchedulerApp._opt_unknown
+
+    def _opt_newest_detail(self, session, underlying):
+        # "Unknown", which can never cause a restart. These tests are about
+        # processes; the real reader would open db/option_ticks.db, and a
+        # test that reads the live tape answers differently by the hour.
+        return None, "not read in this test"
 
     def _launch_opt(self, code):
         self.launches.append(code)
